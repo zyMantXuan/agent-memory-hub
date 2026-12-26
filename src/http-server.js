@@ -1,0 +1,393 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { buildEmbeddingRegistryFromEnv } from './embeddings.js';
+import { SharedMemoryHub } from './hub.js';
+import { resolveDbPath } from './paths.js';
+
+const ADMIN_HTML = fs.readFileSync(fileURLToPath(new URL('./admin.html', import.meta.url)), 'utf8');
+const MAX_BODY_BYTES = 1024 * 1024;
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = Number(process.env.AGENT_MEMORY_RATE_LIMIT ?? 120);
+const READ_ACTIONS = new Set(['search', 'get', 'list', 'history', 'related', 'stats']);
+const WRITE_ACTIONS = new Set(['create', 'update', 'append', 'archive', 'delete', 'restore']);
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function baseHeaders(res) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+}
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded) return;
+  baseHeaders(res);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
+}
+
+function sendError(res, error) {
+  const code = error?.code ?? 'ERROR';
+  const status =
+    code === 'AUTH_FAILED' ? 401 :
+    code === 'FORBIDDEN' ? 403 :
+    code === 'NOT_FOUND' ? 404 :
+    code === 'VERSION_CONFLICT' ? 409 :
+    code === 'VERSION_REQUIRED' ? 400 :
+    code === 'RATE_LIMITED' ? 429 :
+    code === 'AUTH_REQUIRED' ? 401 :
+    code === 'BAD_REQUEST' ? 400 : 500;
+  const payload = { error: { code, message: error?.message ?? String(error) } };
+  if (code === 'VERSION_CONFLICT') {
+    Object.assign(payload.error, {
+      memoryId: error.memoryId,
+      expectedVersion: error.expectedVersion,
+      currentVersion: error.currentVersion,
+      current: error.current,
+    });
+  }
+  sendJson(res, status, payload);
+}
+
+function badRequest(message) {
+  const error = new Error(message);
+  error.code = 'BAD_REQUEST';
+  return error;
+}
+
+async function readJson(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw badRequest('Request body is too large (max 1 MiB)');
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('body must be a JSON object');
+    return value;
+  } catch {
+    throw badRequest('Request body must be a valid JSON object');
+  }
+}
+
+function parseBool(value) {
+  if (value === null || value === undefined || value === '') return undefined;
+  return ['1', 'true', 'yes'].includes(String(value).toLowerCase());
+}
+
+function parseInteger(value) {
+  if (value === null || value === undefined || value === '') return undefined;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? parsed : undefined;
+}
+
+function queryFilters(query) {
+  const filters = {};
+  for (const key of ['query', 'kind', 'category', 'scope', 'agent', 'action', 'actor', 'outcome']) {
+    const value = query.get(key);
+    if (value !== null && value !== '') filters[key] = value;
+  }
+  const tags = query.get('tags');
+  if (tags) filters.tags = tags.split(',').map((tag) => tag.trim()).filter(Boolean);
+  const limit = parseInteger(query.get('limit'));
+  if (limit !== undefined) filters.limit = limit;
+  const offset = parseInteger(query.get('offset'));
+  if (offset !== undefined) filters.offset = offset;
+  const since = parseInteger(query.get('since'));
+  if (since !== undefined) filters.since = since;
+  for (const key of ['includeArchived', 'includeExpired']) {
+    const value = parseBool(query.get(key));
+    if (value !== undefined) filters[key] = value;
+  }
+  return filters;
+}
+
+function dashboard(hub) {
+  hub.requirePermission('admin');
+  const stats = hub.store.stats();
+  const agents = hub.listAgents();
+  const audit = hub.store.auditLog({ limit: 200 });
+  const recentEvents = hub.store.eventsSince(Math.max(0, stats.latestEventSeq - 30), { limit: 50 });
+  const codex = agents.find((agent) => agent.id === 'codex') ?? null;
+  return {
+    generatedAt: nowIso(),
+    service: {
+      name: 'agent-memory-hub',
+      schemaVersion: stats.schemaVersion,
+      dbSizeBytes: stats.dbSizeBytes,
+      lastUpdatedAt: stats.lastUpdatedAt,
+      latestEventSeq: stats.latestEventSeq,
+    },
+    stats,
+    agents,
+    codex,
+    openaiClient: {
+      localClient: 'codex',
+      connected: Boolean(codex?.online),
+      note: 'This Hub is for local Codex; ChatGPT web connectors are not configured in this deployment.',
+    },
+    recentReads: audit.filter((entry) => READ_ACTIONS.has(entry.action)).slice(0, 25),
+    recentWrites: audit.filter((entry) => WRITE_ACTIONS.has(entry.action)).slice(0, 25),
+    recentErrors: audit.filter((entry) => entry.outcome !== 'ok').slice(0, 25),
+    recentAudit: audit.slice(0, 60),
+    sync: {
+      latestEventSeq: stats.latestEventSeq,
+      events: recentEvents,
+      mode: 'local SQLite WAL + events cursor (since)',
+    },
+  };
+}
+
+export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, rateLimitMax = RATE_LIMIT_MAX, embeddingRegistry } = {}) {
+  const resolvedDbPath = resolveDbPath(dbPath);
+  const resolvedEmbeddingRegistry = embeddingRegistry !== undefined
+    ? embeddingRegistry
+    : (buildEmbeddingRegistryFromEnv()?.registry ?? null);
+  const buckets = new Map();
+
+  function allow(tokenId) {
+    const now = Date.now();
+    const bucket = buckets.get(tokenId);
+    if (!bucket || now - bucket.startedAt >= RATE_WINDOW_MS) {
+      buckets.set(tokenId, { startedAt: now, count: 1 });
+      return true;
+    }
+    if (bucket.count >= rateLimitMax) return false;
+    bucket.count += 1;
+    return true;
+  }
+
+  async function withAuth(req, res, handler) {
+    const header = req.headers.authorization ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(header);
+    if (!match) {
+      sendError(res, Object.assign(new Error('Bearer token required'), { code: 'AUTH_REQUIRED' }));
+      return;
+    }
+    let hub;
+    try {
+      hub = new SharedMemoryHub({
+        dbPath: resolvedDbPath,
+        token: match[1].trim(),
+        embeddingRegistry: resolvedEmbeddingRegistry,
+      });
+      if (!allow(hub.auth.tokenId)) {
+        sendError(res, Object.assign(new Error('Rate limit exceeded; retry later'), { code: 'RATE_LIMITED' }));
+        return;
+      }
+      const payload = await handler(hub);
+      sendJson(res, 200, payload);
+    } catch (error) {
+      sendError(res, error);
+    } finally {
+      hub?.close();
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = req.method ?? 'GET';
+      const url = new URL(req.url ?? '/', `http://${host}:${port}`);
+      const pathname = url.pathname;
+      const query = url.searchParams;
+
+      if (method === 'GET' && (pathname === '/' || pathname === '/admin' || pathname === '/admin/')) {
+        baseHeaders(res);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(ADMIN_HTML);
+        return;
+      }
+      if (method === 'GET' && pathname === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/health') {
+        const hub = new SharedMemoryHub({ dbPath: resolvedDbPath, agent: 'health-probe' });
+        try {
+          const health = hub.health();
+          delete health.dbPath;
+          sendJson(res, 200, health);
+        } finally {
+          hub.close();
+        }
+        return;
+      }
+      if (pathname === '/api/dashboard' && method === 'GET') {
+        await withAuth(req, res, (hub) => dashboard(hub));
+        return;
+      }
+      if (pathname === '/api/agent' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({ agent: hub.getAgentInfo() }));
+        return;
+      }
+      if (pathname === '/api/agents' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({ agents: hub.listAgents() }));
+        return;
+      }
+      if (pathname === '/api/agents' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ agent: hub.createAgent(body) }));
+        return;
+      }
+      let match = /^\/api\/agents\/([^/]+)\/tokens$/.exec(pathname);
+      if (match && method === 'POST') {
+        const agentId = decodeURIComponent(match[1]);
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ token: hub.createToken(agentId, body) }));
+        return;
+      }
+      match = /^\/api\/agents\/([^/]+)$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) => ({ agent: hub.getAgentInfo(decodeURIComponent(match[1])) }));
+        return;
+      }
+      if (match && method === 'PATCH') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ agent: hub.updateAgent(decodeURIComponent(match[1]), body) }));
+        return;
+      }
+      if (pathname === '/api/tokens' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({ tokens: hub.listTokens(query.get('agentId') ?? undefined) }));
+        return;
+      }
+      match = /^\/api\/tokens\/([^/]+)\/revoke$/.exec(pathname);
+      if (match && method === 'POST') {
+        await withAuth(req, res, (hub) => hub.revokeToken(decodeURIComponent(match[1])));
+        return;
+      }
+      if (pathname === '/api/audit' && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          hub.requirePermission('admin');
+          const filters = queryFilters(query);
+          return { audit: hub.store.auditLog(filters) };
+        });
+        return;
+      }
+      if (pathname === '/api/stats' && method === 'GET') {
+        await withAuth(req, res, (hub) => hub.stats());
+        return;
+      }
+      if (pathname === '/api/events' && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          hub.requirePermission('read');
+          const since = parseInteger(query.get('since')) ?? 0;
+          const limit = parseInteger(query.get('limit')) ?? 100;
+          const events = hub.store.eventsSince(since, { limit });
+          return { latestEventSeq: hub.store.stats().latestEventSeq, since, events };
+        });
+        return;
+      }
+      if (pathname === '/api/search' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.searchMemoryWithMeta(body));
+        return;
+      }
+      if (pathname === '/api/memories' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({ memories: hub.listMemories(queryFilters(query)) }));
+        return;
+      }
+      if (pathname === '/api/memories' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.createMemory(body));
+        return;
+      }
+      if (pathname === '/api/recent' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({ memories: hub.recentMemories(queryFilters(query)) }));
+        return;
+      }
+      match = /^\/api\/memories\/([^/]+)\/history$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          const history = hub.history(decodeURIComponent(match[1]), { limit: parseInteger(query.get('limit')) });
+          return { memoryId: decodeURIComponent(match[1]), count: history.length, history };
+        });
+        return;
+      }
+      match = /^\/api\/memories\/([^/]+)\/related$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          const result = hub.relatedMemories(decodeURIComponent(match[1]), { limit: parseInteger(query.get('limit')) });
+          if (!result) throw Object.assign(new Error(`Memory not found: ${match[1]}`), { code: 'NOT_FOUND' });
+          return result;
+        });
+        return;
+      }
+      match = /^\/api\/memories\/([^/]+)\/append$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({
+          memory: hub.appendMemory(decodeURIComponent(match[1]), body.content, body.expectedVersion),
+        }));
+        return;
+      }
+      match = /^\/api\/memories\/([^/]+)\/archive$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({
+          memory: hub.archiveMemory(decodeURIComponent(match[1]), body.expectedVersion),
+        }));
+        return;
+      }
+      match = /^\/api\/memories\/([^/]+)\/restore$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({
+          memory: hub.restoreMemory(decodeURIComponent(match[1]), body.targetVersion, body.expectedVersion),
+        }));
+        return;
+      }
+      match = /^\/api\/memories\/([^/]+)$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          const memory = hub.getMemory(decodeURIComponent(match[1]));
+          if (!memory) throw Object.assign(new Error(`Memory not found: ${match[1]}`), { code: 'NOT_FOUND' });
+          return { memory };
+        });
+        return;
+      }
+      if (match && method === 'PATCH') {
+        const body = await readJson(req);
+        const { expectedVersion, ...patch } = body;
+        await withAuth(req, res, (hub) => ({
+          memory: hub.updateMemory(decodeURIComponent(match[1]), patch, expectedVersion),
+        }));
+        return;
+      }
+      if (match && method === 'DELETE') {
+        await withAuth(req, res, (hub) => hub.deleteMemory(
+          decodeURIComponent(match[1]),
+          parseInteger(query.get('expectedVersion')),
+        ));
+        return;
+      }
+      sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'No such Hub API route' } });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  return { server, host, port, dbPath: resolvedDbPath };
+}
+
+export function startHubHttpServer(options = {}) {
+  const created = createHubHttpServer(options);
+  return new Promise((resolve, reject) => {
+    created.server.once('error', reject);
+    created.server.listen(created.port, created.host, () => {
+      const address = created.server.address();
+      resolve({
+        ...created,
+        port: typeof address === 'object' && address ? address.port : created.port,
+        url: `http://${created.host}:${typeof address === 'object' && address ? address.port : created.port}`,
+      });
+    });
+  });
+}

@@ -1,0 +1,15 @@
+# Example configuration for DeepSeek Harness MCP bundle.
+# Copy to cordis.patch.yml and replace placeholders with your local paths and token.
+# NEVER commit cordis.patch.yml or any real AGENT_MEMORY_TOKEN.
+- insert:
+    - id: agent-memory-mcp
+      name: '@local/agent-memory-mcp'
+      config:
+        command: 'node'
+        args:
+          - '/path/to/agent-memory/bin/agent-memory.js'
+          - 'serve-mcp'
+        env:
+          AGENT_MEMORY_AGENT: 'deepseek-harness'
+          AGENT_MEMORY_DB: '/path/to/.agent-memory/memory.db'
+          AGENT_MEMORY_TOKEN: '<YOUR_AGENT_TOKEN>'

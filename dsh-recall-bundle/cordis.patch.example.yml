@@ -1,0 +1,10 @@
+# Example configuration for DeepSeek Harness auto-recall bundle.
+# Copy to cordis.patch.yml and replace placeholders with your local paths.
+- insert:
+    - id: agent-memory-recall
+      name: '@local/agent-memory-recall'
+      config:
+        nodePath: 'node'
+        hookPath: '/path/to/agent-memory/bin/memory-recall-hook.js'
+        dbPath: '/path/to/.agent-memory/memory.db'
+        timeoutMs: 5000

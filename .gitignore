@@ -1,0 +1,17 @@
+node_modules/
+.backups/
+.npm-cache/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.hub-backup-*
+*-token.txt
+.env
+.env.*
+!.env.example
+# Local client configs containing absolute paths or live AGENT_MEMORY_TOKEN
+dsh-bundle/cordis.patch.yml
+dsh-recall-bundle/cordis.patch.yml

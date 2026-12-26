@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent 共享记忆",
+    "description": "把 DeepSeek Harness 接到 Claude 等本地 agent 共用的记忆库。提供检索与写入工具，记录事实、偏好、项目知识、操作流程和任务经验。数据库是 ~/.agent-memory/memory.db 的单个 SQLite 文件。不要保存密钥或密码。"
+  }
+}

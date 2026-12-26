@@ -1,0 +1,28 @@
+{
+  "name": "agent-memory",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Local Shared Memory Hub for multiple AI agents: versioned SQLite memories, authenticated MCP, policy-checked visibility, audit and admin panel.",
+  "type": "module",
+  "bin": {
+    "agent-memory": "./bin/agent-memory.js"
+  },
+  "exports": {
+    ".": "./src/store.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "mcp": "node ./bin/agent-memory.js serve-mcp",
+    "hub": "node ./bin/memory-hub.js",
+    "hub:init": "node ./bin/hub-bootstrap.js",
+    "embeddings:index": "node ./bin/embeddings-index.js",
+    "embeddings:server": "python ./scripts/local-embed-server.py"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.2.0",
+    "zod": "^4.2.0"
+  }
+}

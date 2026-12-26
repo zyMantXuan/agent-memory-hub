@@ -1,0 +1,93 @@
+# Shared Memory Hub v3 验收报告
+
+日期：2026-12-26（Asia/Shanghai）
+目标：本地 Codex + 多 Agent 的 Shared Memory Hub；ChatGPT Web 远程 MCP/OAuth/HTTPS 不在本期范围。
+生产数据库：`~/.agent-memory/memory.db`，schema v3，owner 默认 `local-user`。
+
+## 1. 自动化回归测试
+
+命令：`node --test`（完整权限下运行，因为测试会启动子进程和临时数据库；全部测试使用临时目录，不污染生产库）。
+
+结果：**20/20 通过**（原有 14 项 + 本轮新增 `test/embeddings.test.js` 6 项）。用例包括：
+
+1. Antigravity PreInvocation hook injects shared memory on the first invocation
+2. Antigravity hook returns an empty object when there is no prompt or match
+3. CLI stores and retrieves a memory
+4. DSH recall plugin injects relevant shared memory into the prompt context
+5. embedding vector encoding, decoding and cosine similarity
+6. OpenAI and Local providers report unavailable when unconfigured
+7. provider registration, model switching, reindex and hard-delete cleanup
+8. hybrid and semantic search respect private/restricted visibility and fall back safely to FTS5
+9. mergeHybridResults blends lexical and semantic scores deterministically
+10. concurrent optimistic lock conflict and SQLite backup/restore verification
+11. Hub HTTP API authenticates, enforces scopes and serves the admin panel
+12. authenticated MCP client gets the Hub tool surface and scoped permissions
+13. Hub enforces optimistic locks, history, permissions and token revocation
+14. Hub private memories stay hidden from other agent tokens and token permissions take effect
+15. MCP stdio refuses unauthenticated startup
+16. auto-recall finds global and matching project memories
+17. memory-recall-hook writes standard additionalContext JSON
+18. remember, dedupe, search, filters, update, and forget
+19. two agents share one SQLite database
+20. validation and expiry are enforced
+
+其中验证：token 撤销即时生效、401/403/409 状态、错误码 `VERSION_CONFLICT`/`FORBIDDEN`、admin 不绕过 private/restricted、全局/私有/受限可见性和 allowedAgents（含 semantic/hybrid 路径）、无 token MCP 拒绝、Embedding provider 未配置/失败自动降级回 FTS5、模型原子切换与 `content_hash` 增量/强制 reindex、硬删除清理向量、SQLite backup + `PRAGMA integrity_check` + restore 副本验证。
+
+## 2. 真实 Codex 桌面端验收
+
+入口：OpenAI Codex 桌面 App（进程/包名 OpenAI.Codex，开始菜单显示 ChatGPT），在窗口左上方模式下拉中切换到 **Codex**（不是 ChatGPT 模式），新建 Codex 会话；模型 UI 显示 `6 Luna 中`，使用已认证的本地 `agent_memory` MCP（token 身份 `codex`）。在真实会话中发送测试指令后，Codex 执行了以下 MCP 工具并返回结果：
+
+| 步骤 | 工具 | 观察到的真实 Codex 输出/结果 | 状态 |
+|---|---|---|---|
+| 读身份 | `get_agent_info` | `agent id: codex`；`permissions: read, search, create, update, archive`；`CODEX_MCP_OK` | 通过 |
+| 新建 | `create_memory` | `memory id: 60d08d13-3b82-4350-be48-e64d91d03c08`；`version: 1`；`sourceAgent: codex`；`CODEX_WRITE_OK` | 通过 |
+| 修改 | `update_memory`（expectedVersion=1） | `version: 2`；title 更新为「Codex 本地 Hub 读写验收通过（2026-12-26，已修改）」；`CODEX_EDIT_OK` | 通过 |
+| 搜索 | `search_memory` | `count: 3`；第一条 id 为验收记忆；title 已修改；version 2；`CODEX_SEARCH_OK` | 通过 |
+| 越权删除尝试 | `delete_memory` | Codex 客户端弹出工具审批，选择「拒绝」；Codex 回复：用户拒绝了 MCP 工具调用；没有执行到服务端，也没有删除 | 客户端拦截；不是服务端 FORBIDDEN 实测 |
+
+生产库旁证（Hub API/审计）：
+
+- `get_memory` 返回验收记忆：`sourceAgent=codex`、`ownerAgentId=codex`、`ownerId=local-user`、`visibility=global`、`version=2`、`importance=5`、`confirmed=false`。
+- `get_memory_history` 两条历史：version 1 action=create actor=codex；version 2 action=update actor=codex。
+- Dashboard 审计的 `actor=codex` 包含 `create`（id 18）和 `update`（id 20），状态 ok。
+- 截图中曾观察到点击删除后内存仍为 active/version 2；随后 Hub `get_memory` 再次确认未改变。
+
+说明：最初在 ChatGPT 模式发送同一只读 Prompt 时，模型回答“当前会话中没有发现可调用的 agent_memory MCP 工具 get_agent_info”，即 **ChatGPT 模式看不到本地 MCP**。切换到 Codex 模式后上述步骤才成功；这验证了必须区分 ChatGPT 与 Codex。`codex exec` CLI 尝试因网络请求超时和免费 ChatGPT 账号不支持默认 CLI 模型 `gpt-6.3-astra` 失败；真实桌面端 Codex 模式验收通过。
+
+## 3. A–J 验收映射（Codex 本地目标）
+
+原始方案的部分 A–J 条目以 ChatGPT 为对象；以下是本期 Codex 本地目标的等价映射，**不宣称 ChatGPT Web 已连接**。
+
+| 项 | 内容 | 本期证据 | 状态 |
+|---|---|---|---|
+| A | Hub 服务部署 | 生产库 schema v3；`/api/health` 返回 `ok:true`；管理 HTTP 仅绑定 127.0.0.1:3847 | 通过 |
+| B | MCP 工具可调用 | DSH 经认证 MCP 调用 `get_agent_info`/`health_check`/`get_memory`；真实 Codex 模式调用四类工具成功；14 项测试 | 通过 |
+| C/D | OpenAI 客户端读取/搜索 | 真实 Codex 模式 `get_agent_info` 与 `search_memory` 成功 | 通过（Codex） |
+| E/F | OpenAI 客户端写入/修改 | 真实 Codex 模式 `create_memory` 与 `update_memory` 成功，审计/历史交叉验证 | 通过（Codex） |
+| G | 同时修改冲突 | `hub.test.js`：过期 expectedVersion 返回 VERSION_CONFLICT（含 currentVersion/current）；HTTP 测试 409 | 通过（自动化；非真实 Codex 并发） |
+| H | 撤销授权后拒绝 | `hub.test.js`/`http.test.js`：撤销 token 后旧 hub 调用 AUTH_FAILED，HTTP 401 | 通过（自动化；未撤销真实 Codex token） |
+| I | 越权删除被拒 | 自动化 hub/HTTP 测试验证无 delete 权限返回 FORBIDDEN 且记忆保留；真实 Codex 的 delete 尝试被客户端审批拦截并拒绝，未到达服务端 | 自动化通过；真实 Codex 仅客户端层拒绝 |
+| J | 备份恢复 | 对当前生产库做 SQLite 在线备份、integrity_check=ok，在恢复副本上读取 Codex 验收 version 2 和 stats 成功；见下 | 通过 |
+
+## 4. 备份恢复（J）实测
+
+- 备份目录：`<REPO_DIR>/.backups/hub-v3-acceptance-20261226-192005`
+- 备份文件 `memory.db`：SQLite backup API 一致性快照。
+- `PRAGMA integrity_check`：`ok`。
+- 备份时生产数据：schema v3，37 条记忆，39 条历史；包含真实 Codex 创建的验收记忆及其 version 2。
+- 把备份复制为 `restore-check.db` 后用 `AgentMemory` 打开：stats schema 3、total 37、active 36、archived 1、history 39、event seq 3；按 id 读取验收记忆得到 title 已修改、version 2、status active、sourceAgent codex、importance 5。
+- 未用备份覆盖生产库（只做 restore 副本验证）。
+
+## 5. 明确未完成 / 限制
+
+- **ChatGPT Web 远程 MCP + OAuth/HTTPS 未实现**；ChatGPT 模式看不到本机 MCP 工具（实测）；须企业/商业工作区及远程连接方案，不在本期。
+- **本地 Embedding 服务已部署并实测（2026-12-26 晚）**：使用本机 Python 3.12 + `fastembed 0.10.0` + `BAAI/bge-small-zh-v1.5`（512 维，约 90 MB，缓存于 `D:\fastembed-cache`），服务 `scripts/local-embed-server.py` 绑定 `127.0.0.1:11435`。已在 SQLite 一致备份（`.backups/hub-v3-pre-embed-20261226/memory.db`，`integrity_check=ok`）后为生产库 37 条活跃记忆完成向量索引（`fastembed::BAAI/bge-small-zh-v1.5::1::512`），实测中文自然语言查询下 `lexical`、`semantic`、`hybrid` 均返回准确结果且 `fallback: false`。默认检索模式仍保持 `fts5_bm25_lexical`；启用需设置 `AGENT_MEMORY_EMBEDDING_PROVIDER=fastembed` 并保持本地服务运行。
+- **客户端进程状态**：升级后新启动的 DSH、真实 Codex（Codex 模式）以及本轮 **Antigravity 新会话**（2026-12-26 19:37，`get_agent_info` 返回 `id: antigravity`、`schemaVersion: 3`）均已确认使用新认证 MCP；仍运行的旧 Claude 进程需重启对应 App 才加载新 token/工具。生产库当前 37 条记忆均为 global，尚无 private/restricted 生产数据；隔离由自动化测试验证。
+- **G/H/I 的真实 Codex 并发/撤销/服务端越权删除**没有以真实 Codex 会话做破坏性测试；由自动化测试覆盖（含本轮新增的双 Hub 实例并发冲突与备份恢复测试）。真实 Codex 的删除尝试被客户端审批层拒绝。
+- 本项目是单用户多 Agent 身份隔离；仅预留 owner_id 和可替换策略，不做完整多用户/多租户 UI、计费或配额。
+
+## 6. 入口
+
+- 管理面板：`http://127.0.0.1:3847/admin`（`npm run hub` 启动；管理员 token 在 `~/.agent-memory/admin-token.txt`，不得写入记忆/聊天）。
+- 架构：`docs/ARCHITECTURE.md`
+- 备份：`.backups/hub-v2-20261226-170200`（v1→v2 前）、`.backups/hub-v3-20261226-185531`（v2→v3 前）、`.backups/hub-v3-acceptance-20261226-192005`（当前验收备份）。

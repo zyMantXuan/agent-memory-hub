@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent memory",
+    "description": "Connects DeepSeek Harness to the shared local memory used by Claude and other agents. Adds memory_search and memory_remember tools for facts, preferences, project knowledge, procedures, and task lessons. The store is a single SQLite file at ~/.agent-memory/memory.db. Do not store secrets."
+  }
+}

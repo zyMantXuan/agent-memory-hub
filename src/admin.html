@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Memory Hub</title>
+  <style>
+    :root { color-scheme: light; --bg:#f4f6fa; --panel:#ffffff; --ink:#172033; --muted:#667085; --line:#e4e8f0; --accent:#3557d6; --good:#0a7a4b; --warn:#b54708; --bad:#b42318; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; font-size:14px; }
+    header { background:#101a33; color:#fff; padding:18px 28px; display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap; }
+    header h1 { font-size:19px; margin:0; letter-spacing:.2px; }
+    header small { color:#b9c5e6; display:block; margin-top:4px; }
+    .pill { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:12px; background:#e9eefc; color:#233a8f; }
+    .pill.good { background:#e6f5ee; color:var(--good); }
+    .pill.off { background:#f2f4f7; color:var(--muted); }
+    .pill.bad { background:#feeceb; color:var(--bad); }
+    main { max-width:1320px; margin:0 auto; padding:22px 28px 52px; }
+    .login { max-width:560px; margin:58px auto; background:var(--panel); padding:26px; border:1px solid var(--line); border-radius:14px; box-shadow:0 8px 28px rgba(23,32,51,.06); }
+    .login h2 { margin:0 0 8px; font-size:18px; }
+    .login p { margin:0 0 18px; color:var(--muted); line-height:1.65; }
+    input[type=password] { width:100%; padding:10px 12px; border:1px solid #cfd6e4; border-radius:8px; font:inherit; }
+    button { border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:8px; padding:8px 13px; cursor:pointer; font:inherit; }
+    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+    button:hover { filter:brightness(.97); }
+    .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .row.between { justify-content:space-between; }
+    .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin:0 0 16px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:15px 16px; }
+    .card .label { color:var(--muted); font-size:12px; margin-bottom:7px; }
+    .card .value { font-size:27px; font-weight:650; letter-spacing:-.3px; }
+    .card .hint { color:var(--muted); font-size:12px; margin-top:6px; line-height:1.5; }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:17px 18px; margin-top:14px; }
+    .panel h2 { font-size:15px; margin:0 0 12px; }
+    .panel h2 small { color:var(--muted); font-weight:400; margin-left:6px; }
+    table { width:100%; border-collapse:collapse; }
+    th, td { text-align:left; padding:8px 7px; border-top:1px solid var(--line); vertical-align:top; overflow-wrap:anywhere; }
+    th { color:var(--muted); font-weight:600; font-size:12px; border-top:0; white-space:nowrap; }
+    .muted { color:var(--muted); }
+    .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:12px; }
+    .chips { display:flex; flex-wrap:wrap; gap:5px; }
+    .chip { font-size:11px; padding:2px 7px; background:#eef2fb; color:#2a468f; border-radius:5px; }
+    .grid2 { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:14px; }
+    .empty { color:var(--muted); padding:10px 0; }
+    .category-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; }
+    .cat { display:flex; justify-content:space-between; gap:8px; border:1px solid var(--line); border-radius:7px; padding:7px 9px; }
+    .notice { margin-top:14px; border:1px solid #f3d9b5; background:#fff8ef; color:#7a4a10; padding:11px 13px; border-radius:9px; line-height:1.6; }
+    footer { color:var(--muted); font-size:12px; margin-top:18px; line-height:1.7; }
+    code { background:#eef2fb; padding:1px 4px; border-radius:4px; }
+    @media (max-width: 860px) { main { padding:16px; } .grid2 { grid-template-columns:1fr; } header { padding:15px 16px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><h1>Agent Memory Hub</h1><small>本地多 Agent 共享记忆 · Codex 管理面板</small></div>
+    <div class="row"><span id="servicePill" class="pill off">未连接</span><button id="refreshBtn" type="button" hidden>刷新</button><button id="logoutBtn" type="button" hidden>退出</button></div>
+  </header>
+  <main>
+    <section id="loginView" class="login">
+      <h2>管理员登录</h2>
+      <p>请输入管理员 token。token 只保存在当前标签页的 <code>sessionStorage</code> 中，不会上传到其他服务。若尚未生成，请查看管理员 token 文件；不要把它写入共享记忆或聊天记录。</p>
+      <form id="loginForm" class="row" style="flex-wrap:nowrap">
+        <input id="tokenInput" type="password" autocomplete="off" placeholder="粘贴管理员 token" required>
+        <button class="primary" type="submit">进入</button>
+      </form>
+      <p id="loginMessage" class="muted" style="margin-top:14px"></p>
+    </section>
+
+    <div id="dashboard" hidden>
+      <div id="errorBanner" class="notice" style="display:none"></div>
+      <div class="cards">
+        <div class="card"><div class="label">记忆总量</div><div class="value" id="mTotal">–</div><div class="hint" id="mTotalHint"></div></div>
+        <div class="card"><div class="label">活跃 / 已归档</div><div class="value" id="mActive">–</div><div class="hint">正常检索只返回活跃记忆</div></div>
+        <div class="card"><div class="label">版本历史 / 审计</div><div class="value" id="mHistory">–</div><div class="hint" id="mHistoryHint"></div></div>
+        <div class="card"><div class="label">同步事件序号</div><div class="value" id="mSeq">–</div><div class="hint">增量同步游标（events.seq）</div></div>
+        <div class="card"><div class="label">Schema 版本</div><div class="value" id="mSchema">–</div><div class="hint" id="mUpdated"></div></div>
+      </div>
+
+      <div class="grid2">
+        <section class="panel">
+          <h2>Codex（本机）<small>OpenAI 侧客户端的连接状态</small></h2>
+          <div id="codexBox"></div>
+        </section>
+        <section class="panel">
+          <h2>在线 Agent 与权限</h2>
+          <div id="agentsBox"></div>
+        </section>
+      </div>
+
+      <section class="panel">
+        <h2>分类与可见性统计<small>global / private / restricted</small></h2>
+        <div id="categoriesBox" class="category-grid"></div>
+        <div id="visibilityBox" class="category-grid" style="margin-top:10px"></div>
+      </section>
+
+      <div class="grid2">
+        <section class="panel">
+          <h2>最近写入<small>保留最近 25 条</small></h2>
+          <div id="writesBox"></div>
+        </section>
+        <section class="panel">
+          <h2>最近读取 / 检索<small>保留最近 25 条</small></h2>
+          <div id="readsBox"></div>
+        </section>
+      </div>
+
+      <div class="grid2">
+        <section class="panel">
+          <h2>最近错误 / 被拒绝操作</h2>
+          <div id="errorsBox"></div>
+        </section>
+        <section class="panel">
+          <h2>同步事件<small>最近 30 条</small></h2>
+          <div id="eventsBox"></div>
+        </section>
+      </div>
+
+      <section class="panel">
+        <h2>最近审计明细<small>最多 60 条</small></h2>
+        <div id="auditBox"></div>
+      </section>
+      <div class="notice">当前部署定位为<strong>本地 Codex</strong>：Codex 通过 stdio MCP 访问本机共享库。ChatGPT 网页版连接器不在本次范围；本面板不会显示为已连接 ChatGPT Web。检索目前为 FTS5/BM25 词法检索，未启用 embedding 语义检索。</div>
+      <footer>API 根地址：<code id="apiBase"></code> · 只监听 127.0.0.1 · 所有管理数据请求需要 Bearer token。token 轮换/撤销、权限变更建议通过管理员 API 操作。</footer>
+    </div>
+  </main>
+  <script>
+    const state = { token: sessionStorage.getItem('agentMemoryHubToken') || '', timer: null, loading: false };
+    const $ = (id) => document.getElementById(id);
+    const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+    const fmtTime = (value) => { if (!value) return '—'; const date = new Date(value); return Number.isNaN(date.getTime()) ? esc(value) : date.toLocaleString('zh-CN', { hour12:false }); };
+    const fmtBytes = (n) => { if (!Number.isFinite(Number(n))) return '—'; const units = ['B','KB','MB','GB']; let v = Number(n), i = 0; while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; } return v.toFixed(i ? 1 : 0) + ' ' + units[i]; };
+    function setStatus(text, cls) { const pill = $('servicePill'); pill.textContent = text; pill.className = 'pill ' + (cls || ''); }
+    function showLogin(message = '') { $('dashboard').hidden = true; $('loginView').hidden = false; $('refreshBtn').hidden = true; $('logoutBtn').hidden = true; $('loginMessage').textContent = message; setStatus('未连接', 'off'); }
+    function table(headers, rows, emptyText = '暂无数据') {
+      if (!rows.length) return '<div class="empty">' + esc(emptyText) + '</div>';
+      return '<table><thead><tr>' + headers.map((h) => '<th>' + esc(h) + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+    }
+    function auditRows(entries) {
+      return entries.map((e) => '<tr><td class="mono">' + fmtTime(e.createdAt) + '</td><td>' + esc(e.actor || '—') + '</td><td>' + esc(e.action) + '</td><td>' + esc(e.target || '—') + '</td><td>' + esc(e.outcome) + '</td></tr>');
+    }
+    function render(data) {
+      const s = data.stats || {};
+      $('mTotal').textContent = s.total ?? '–';
+      $('mTotalHint').textContent = '数据库 ' + fmtBytes(s.dbSizeBytes);
+      $('mActive').textContent = (s.active ?? '–') + ' / ' + (s.archived ?? '–');
+      $('mHistory').textContent = (s.historyEntries ?? '–') + ' / ' + (s.auditEntries ?? '–');
+      $('mHistoryHint').textContent = '版本快照 / 审计日志条数';
+      $('mSeq').textContent = s.latestEventSeq ?? '–';
+      $('mSchema').textContent = s.schemaVersion ?? '–';
+      $('mUpdated').textContent = '最后更新 ' + fmtTime(s.lastUpdatedAt);
+      $('apiBase').textContent = window.location.origin + '/api';
+
+      const codex = data.codex;
+      if (codex) {
+        $('codexBox').innerHTML = '<div class="row" style="margin-bottom:10px"><span class="pill ' + (codex.online ? 'good' : 'off') + '">' + (codex.online ? '在线' : '离线/最近未活动') + '</span><span class="muted">最近活动：' + fmtTime(codex.lastSeenAt) + '</span></div>'
+          + '<div><strong>' + esc(codex.name) + '</strong> <span class="muted mono">' + esc(codex.id) + '</span></div>'
+          + '<div class="chips" style="margin:9px 0">' + (codex.permissions || []).map((p) => '<span class="chip">' + esc(p) + '</span>').join('') + '</div>'
+          + '<div class="muted" style="line-height:1.7">active tokens: ' + esc(codex.activeTokenCount) + '<br>' + esc(data.openaiClient?.note || '') + '</div>';
+      } else {
+        $('codexBox').innerHTML = '<div class="empty">尚无 codex Agent 记录。请先运行 Hub 初始化以创建身份和 token。</div>';
+      }
+      const agents = data.agents || [];
+      $('agentsBox').innerHTML = table(['Agent','Kind','权限','在线','最近活动','Active tokens'], agents.map((a) =>
+        '<tr><td><strong>' + esc(a.name) + '</strong><div class="muted mono">' + esc(a.id) + '</div></td><td>' + esc(a.kind || '—') + '</td><td><div class="chips">' + (a.permissions || []).map((p) => '<span class="chip">' + esc(p) + '</span>').join('') + '</div></td><td>' + (a.online ? '<span class="pill good">在线</span>' : '<span class="pill off">离线</span>') + '</td><td class="mono">' + fmtTime(a.lastSeenAt) + '</td><td>' + esc(a.activeTokenCount ?? 0) + '</td></tr>'
+      ));
+      const categories = s.categories || {};
+      $('categoriesBox').innerHTML = Object.entries(categories).map(([name, count]) => '<div class="cat"><span>' + esc(name) + '</span><strong>' + esc(count) + '</strong></div>').join('');
+      const visibilities = s.visibilities || {};
+      const visibilityLabels = { global: 'global（共享）', private: 'private（仅所属 Agent）', restricted: 'restricted（显式授权）' };
+      $('visibilityBox').innerHTML = Object.entries(visibilities).map(([name, count]) => '<div class="cat"><span>' + esc(visibilityLabels[name] || name) + '</span><strong>' + esc(count) + '</strong></div>').join('');
+      const writes = data.recentWrites || [];
+      $('writesBox').innerHTML = table(['时间','Agent','操作','对象'], writes.map((e) => '<tr><td class="mono">' + fmtTime(e.createdAt) + '</td><td>' + esc(e.actor || '—') + '</td><td>' + esc(e.action) + '</td><td class="mono">' + esc(e.target || '—') + '</td></tr>'), '暂无写入');
+      const reads = data.recentReads || [];
+      $('readsBox').innerHTML = table(['时间','Agent','操作','对象'], reads.map((e) => '<tr><td class="mono">' + fmtTime(e.createdAt) + '</td><td>' + esc(e.actor || '—') + '</td><td>' + esc(e.action) + '</td><td class="mono">' + esc(e.target || '—') + '</td></tr>'), '暂无读取');
+      const errors = data.recentErrors || [];
+      $('errorsBox').innerHTML = errors.length ? table(['时间','Agent','操作','结果'], errors.map((e) => '<tr><td class="mono">' + fmtTime(e.createdAt) + '</td><td>' + esc(e.actor || '—') + '</td><td>' + esc(e.action) + '</td><td><span class="pill bad">' + esc(e.outcome) + '</span></td></tr>')) : '<div class="empty">暂无错误或被拒绝操作</div>';
+      const events = data.sync?.events || [];
+      $('eventsBox').innerHTML = table(['Seq','时间','类型','对象','版本'], events.slice().reverse().map((ev) => '<tr><td class="mono">' + esc(ev.seq) + '</td><td class="mono">' + fmtTime(ev.createdAt) + '</td><td>' + esc(ev.type) + '</td><td class="mono">' + esc(ev.memoryId || '—') + '</td><td>' + esc(ev.version ?? '—') + '</td></tr>'), '暂无事件');
+      $('auditBox').innerHTML = table(['时间','Agent','操作','对象','结果'], auditRows(data.recentAudit || []));
+      $('errorBanner').style.display = 'none';
+      setStatus('已连接 · 管理员', 'good');
+    }
+    async function load() {
+      if (!state.token || state.loading) return;
+      state.loading = true;
+      try {
+        const response = await fetch('/api/dashboard', { headers: { Authorization: 'Bearer ' + state.token }, cache: 'no-store' });
+        let data;
+        try { data = await response.json(); } catch { data = {}; }
+        if (!response.ok) {
+          if (response.status === 401) { state.token = ''; sessionStorage.removeItem('agentMemoryHubToken'); showLogin('管理员 token 无效、已过期或已被撤销。'); return; }
+          throw new Error(data.error?.message || ('HTTP ' + response.status));
+        }
+        $('loginView').hidden = true; $('dashboard').hidden = false; $('refreshBtn').hidden = false; $('logoutBtn').hidden = false;
+        render(data);
+      } catch (error) {
+        $('errorBanner').style.display = 'block';
+        $('errorBanner').textContent = '加载失败：' + (error?.message || String(error));
+        setStatus('连接失败', 'bad');
+      } finally { state.loading = false; }
+    }
+    $('loginForm').addEventListener('submit', (event) => { event.preventDefault(); state.token = $('tokenInput').value.trim(); if (!state.token) return; sessionStorage.setItem('agentMemoryHubToken', state.token); $('tokenInput').value = ''; load(); });
+    $('refreshBtn').addEventListener('click', load);
+    $('logoutBtn').addEventListener('click', () => { state.token = ''; sessionStorage.removeItem('agentMemoryHubToken'); showLogin(); });
+    if (state.token) load(); else showLogin();
+    state.timer = setInterval(() => { if (state.token && document.visibilityState === 'visible') load(); }, 5000);
+  </script>
+</body>
+</html>

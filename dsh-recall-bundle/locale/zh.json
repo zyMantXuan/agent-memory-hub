@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent 记忆自动召回",
+    "description": "在 DeepSeek Harness 每次收到用户消息时，自动搜索共享记忆库并把相关的 global 记忆注入模型上下文。project 范围的记忆仍可通过 Agent memory 的 MCP 工具读取。依赖 agent-memory 项目和共享记忆数据库。"
+  }
+}

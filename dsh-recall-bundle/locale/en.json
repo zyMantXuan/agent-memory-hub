@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent memory auto-recall",
+    "description": "Automatically searches the shared local agent memory before each DeepSeek Harness user prompt and injects relevant global memories into the model context. Project-scoped memories remain available through the Agent memory MCP tools. Requires the agent-memory project and its memory database."
+  }
+}
