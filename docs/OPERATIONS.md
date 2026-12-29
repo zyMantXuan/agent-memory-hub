@@ -1,6 +1,6 @@
 # Shared Memory Hub v3 运维、API、安全与维护手册
 
-> 适用版本：`agent-memory` v0.4.0 / SQLite schema v4（2026-12-29）  
+> 适用版本：`agent-memory` v0.5.0 / SQLite schema v5（2026-12-29）  
 > 部署目标：**本地单用户（`local-user`）、多 Agent 身份隔离**。ChatGPT Web 远程 MCP / OAuth / HTTPS 不在本期范围。  
 > **安全铁律**：严禁把任何 Token、API Key、密码、私钥或验证码写入回复、记忆、文档、日志或代码仓库。
 
@@ -65,6 +65,11 @@ npm test
 | `send_message` | `create` | 发点对点私信或全体广播（`handoff/question/blocker/review/info`） |
 | `get_inbox` | `read` | 查看当前 Agent 收件箱（支持 `unreadOnly`、`kind`、`taskId`） |
 | `ack_message` | `read` | 标记一条或多条收件箱消息为已读（广播消息按 Agent 独立记录） |
+| `acquire_lock` | `update` | 对文件/模块/分支加带租约和单调 `fencingToken` 的软资源锁（冲突返回 `LOCK_HELD`） |
+| `release_lock` | `update` | 释放自己持有的资源锁或按 `taskId` 释放关联锁（`force=true` 仅 `admin` 可用） |
+| `list_locks` | `read` | 查看活跃资源锁列表 |
+| `set_agent_status` | 已认证 | 更新当前 Agent 自己的 `presence`、`capabilities`、`currentTaskId`、`statusNote` |
+| `list_agents_directory` | `read` | 查看同 owner 活跃 Agent 协作名录（按 `capability`/`presence` 过滤，不暴露 token 信息） |
 
 ### 2.2 本地管理 HTTP API
 
@@ -102,6 +107,11 @@ npm test
 | `GET` | `/api/inbox` | `read` | 当前 Agent 收件箱 |
 | `POST` | `/api/messages` | `create` | 发送点对点或广播协作消息 |
 | `POST` | `/api/messages/ack` | `read` | 标记消息已读 |
+| `GET` | `/api/locks` | `read` | 查看活跃资源锁 |
+| `POST` | `/api/locks/acquire` | `update` | 申请/续租/接管过期资源锁（冲突返回 `409 LOCK_HELD`） |
+| `POST` | `/api/locks/release` | `update` | 释放资源锁 |
+| `GET` | `/api/directory` | `read` | 同 owner 活跃 Agent 协作名录 |
+| `PATCH` | `/api/agent/status` | 已认证 | 更新当前 Agent 自身状态与能力标签 |
 
 HTTP 错误码：`401`（未认证/token 无效或已撤销）、`403`（权限不足或不可见）、`404`（未找到）、`409`（`VERSION_CONFLICT`，返回当前记录）、`429`（限流）、`400`（参数错误/缺 `expectedVersion`）。
 
@@ -239,8 +249,8 @@ agent-memory/
     memory-recall-hook-claude.js        Claude Code/Desktop wrapper（hub + claude-code）
     memory-recall-hook-codex.js         Codex wrapper（hub + codex）
   src/
-    store.js                            SQLite schema v4、FTS5、版本/历史/审计/事件、embedding 表读写
-    collab.js                           多 Agent 协作存储（tasks 原子抢单/租约/依赖、agent_messages 信箱）
+    store.js                            SQLite schema v5、FTS5、版本/历史/审计/事件、embedding 表读写
+    collab.js                           多 Agent 协作存储（tasks、fencing 资源锁、标准 handoff、agent_messages 信箱）
     policy.js                           MemoryPolicy 统一权限与可见性过滤接口
     hub.js                              SharedMemoryHub 统一服务层（认证、策略、检索、embedding 管理）
     hub-tools.js                        新 MCP 工具面（15 个 Hub 工具）
@@ -254,7 +264,8 @@ agent-memory/
     cli.js                              CLI 实现
     paths.js                            默认数据库路径解析
   test/
-    collab.test.js                      多 Agent 协作（任务依赖、原子抢单、租约接管、私信隔离、MCP/HTTP/Hook）
+    phase2.test.js                      Phase 2 测试（fencing 资源锁、能力名录/匹配、标准 handoff、HTTP/MCP/Hook）
+    collab.test.js                      Phase 1 测试（任务依赖、原子抢单、租约接管、私信隔离、MCP/HTTP/Hook）
     embeddings.test.js                  Embedding/模型切换/reindex/Hybrid 降级/隔离/并发冲突/备份恢复
     hub.test.js                         Hub 核心、乐观锁、历史、撤销、隔离
     hub-mcp.test.js                     认证 MCP 工具面测试

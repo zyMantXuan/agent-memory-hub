@@ -1,8 +1,8 @@
 {
   "name": "agent-memory",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Local-first Multi-Agent Shared Memory & Collaboration Hub: versioned SQLite memories, atomic task board with leases, async handoff inbox, authenticated MCP, policy-checked visibility, audit and admin panel.",
+  "description": "Local-first Multi-Agent Shared Memory & Collaboration Hub: versioned SQLite memories, atomic task board with leases, fencing-token resource locks, agent capability routing, async handoff inbox, authenticated MCP and admin panel.",
   "type": "module",
   "bin": {
     "agent-memory": "./bin/agent-memory.js"

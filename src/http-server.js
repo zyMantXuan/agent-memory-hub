@@ -13,7 +13,7 @@ const READ_ACTIONS = new Set(['search', 'get', 'list', 'history', 'related', 'st
 const WRITE_ACTIONS = new Set([
   'create', 'update', 'append', 'archive', 'delete', 'restore',
   'task.create', 'task.claim', 'task.update', 'task.release', 'task.complete', 'task.submit_review',
-  'message.send', 'message.ack',
+  'message.send', 'message.ack', 'lock.acquire', 'lock.release', 'agent.status',
 ]);
 
 function nowIso() {
@@ -44,6 +44,7 @@ function sendError(res, error) {
     code === 'TASK_ALREADY_CLAIMED' ? 409 :
     code === 'TASK_BLOCKED_BY_DEPS' ? 409 :
     code === 'TASK_NOT_CLAIMABLE' ? 409 :
+    code === 'LOCK_HELD' ? 409 :
     code === 'VERSION_REQUIRED' ? 400 :
     code === 'RATE_LIMITED' ? 429 :
     code === 'AUTH_REQUIRED' ? 401 :
@@ -66,6 +67,11 @@ function sendError(res, error) {
     Object.assign(payload.error, {
       taskId: error.taskId,
       unmetDependencies: error.unmetDependencies,
+    });
+  } else if (code === 'LOCK_HELD') {
+    Object.assign(payload.error, {
+      resourceKey: error.resourceKey,
+      current: error.current,
     });
   }
   sendJson(res, status, payload);
@@ -248,6 +254,21 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
         await withAuth(req, res, (hub) => ({ agent: hub.getAgentInfo() }));
         return;
       }
+      if (pathname === '/api/agent/status' && method === 'PATCH') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ agent: hub.setAgentStatus(body) }));
+        return;
+      }
+      if (pathname === '/api/directory' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({
+          agents: hub.listAgentsDirectory({
+            capability: query.get('capability') ?? undefined,
+            presence: query.get('presence') ?? undefined,
+            onlineOnly: parseBool(query.get('onlineOnly')),
+          }),
+        }));
+        return;
+      }
       if (pathname === '/api/agents' && method === 'GET') {
         await withAuth(req, res, (hub) => ({ agents: hub.listAgents() }));
         return;
@@ -396,6 +417,8 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
             status: query.get('status') ?? undefined,
             scope: query.get('scope') ?? undefined,
             assigneeAgentId: query.get('assigneeAgentId') ?? undefined,
+            requiredCapability: query.get('requiredCapability') ?? undefined,
+            matchMyCapabilities: parseBool(query.get('matchMyCapabilities')),
             onlyMine: parseBool(query.get('onlyMine')),
             onlyClaimable: parseBool(query.get('onlyClaimable')),
             includeDone: parseBool(query.get('includeDone')),
@@ -466,6 +489,28 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
         const body = await readJson(req);
         const ids = [...(Array.isArray(body.messageIds) ? body.messageIds : []), ...(body.messageId ? [body.messageId] : [])];
         await withAuth(req, res, (hub) => hub.ackMessage(ids));
+        return;
+      }
+      if (pathname === '/api/locks' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({
+          locks: hub.listLocks({
+            scope: query.get('scope') ?? undefined,
+            holderAgentId: query.get('holderAgentId') ?? undefined,
+            taskId: query.get('taskId') ?? undefined,
+            includeExpired: parseBool(query.get('includeExpired')),
+            limit: parseInteger(query.get('limit')),
+          }),
+        }));
+        return;
+      }
+      if (pathname === '/api/locks/acquire' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.acquireLock(body.resourceKey, body));
+        return;
+      }
+      if (pathname === '/api/locks/release' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.releaseLock(body));
         return;
       }
 

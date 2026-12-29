@@ -94,6 +94,11 @@
       </section>
 
       <section class="panel">
+        <h2>活跃资源锁（防文件踩踏）<small>带单调递增 Fencing Token 的软租约锁；任务完成时自动释放</small></h2>
+        <div id="locksBox"></div>
+      </section>
+
+      <section class="panel">
         <h2>广播协作消息<small>最近 15 条广播（点对点私信严格隔离，不在面板暴露正文）</small></h2>
         <div id="broadcastsBox"></div>
       </section>
@@ -159,7 +164,7 @@
       $('mSeq').textContent = s.latestEventSeq ?? '–';
       const collab = data.collab || {};
       $('mTasks').textContent = (collab.activeTaskCount ?? 0) + ' / ' + (collab.doneTaskCount ?? 0);
-      $('mTasksHint').textContent = '协作消息总数 ' + (collab.messageTotal ?? 0);
+      $('mTasksHint').textContent = '协作消息 ' + (collab.messageTotal ?? 0) + ' · 活跃锁 ' + (collab.activeLockCount ?? 0);
       $('mSchema').textContent = s.schemaVersion ?? '–';
       $('mUpdated').textContent = '最后更新 ' + fmtTime(s.lastUpdatedAt);
       $('apiBase').textContent = window.location.origin + '/api';
@@ -174,8 +179,8 @@
         $('codexBox').innerHTML = '<div class="empty">尚无 codex Agent 记录。请先运行 Hub 初始化以创建身份和 token。</div>';
       }
       const agents = data.agents || [];
-      $('agentsBox').innerHTML = table(['Agent','Kind','权限','在线','最近活动','Active tokens'], agents.map((a) =>
-        '<tr><td><strong>' + esc(a.name) + '</strong><div class="muted mono">' + esc(a.id) + '</div></td><td>' + esc(a.kind || '—') + '</td><td><div class="chips">' + (a.permissions || []).map((p) => '<span class="chip">' + esc(p) + '</span>').join('') + '</div></td><td>' + (a.online ? '<span class="pill good">在线</span>' : '<span class="pill off">离线</span>') + '</td><td class="mono">' + fmtTime(a.lastSeenAt) + '</td><td>' + esc(a.activeTokenCount ?? 0) + '</td></tr>'
+      $('agentsBox').innerHTML = table(['Agent','状态 / 能力','权限','在线','最近活动','Active tokens'], agents.map((a) =>
+        '<tr><td><strong>' + esc(a.name) + '</strong><div class="muted mono">' + esc(a.id) + '</div></td><td><span class="pill ' + (a.presence === 'blocked' ? 'bad' : (a.presence === 'busy' ? 'good' : 'off')) + '">' + esc(a.presence || 'idle') + '</span><div class="chips" style="margin-top:4px">' + (a.capabilities || []).map((c) => '<span class="chip">' + esc(c) + '</span>').join('') + '</div></td><td><div class="chips">' + (a.permissions || []).map((p) => '<span class="chip">' + esc(p) + '</span>').join('') + '</div></td><td>' + (a.online ? '<span class="pill good">在线</span>' : '<span class="pill off">离线</span>') + '</td><td class="mono">' + fmtTime(a.lastSeenAt) + '</td><td>' + esc(a.activeTokenCount ?? 0) + '</td></tr>'
       ));
       const activeTasks = collab.activeTasks || [];
       $('tasksBox').innerHTML = table(
@@ -187,6 +192,12 @@
           return '<tr><td><span class="pill ' + pillCls + '">' + esc(t.status) + '</span></td><td>P' + esc(t.priority) + '</td><td><strong>' + esc(t.title) + '</strong><div class="muted mono">' + esc(t.id) + '</div>' + deps + '</td><td class="mono">' + esc(t.scope) + '</td><td class="mono">' + esc(t.assigneeAgentId || '未认领') + ' / ' + esc(t.ownerAgentId) + '</td><td class="mono">' + esc(lease) + ' · v' + esc(t.version) + '</td></tr>';
         }),
         '暂无活跃协作任务',
+      );
+      const activeLocks = collab.activeLocks || [];
+      $('locksBox').innerHTML = table(
+        ['资源路径 / Key','持有人','Fencing','Scope','关联任务','过期时间','说明'],
+        activeLocks.map((l) => '<tr><td class="mono"><strong>' + esc(l.resourceKey) + '</strong></td><td class="mono">' + esc(l.holderAgentId) + '</td><td class="mono">#' + esc(l.fencingToken) + '</td><td class="mono">' + esc(l.scope) + '</td><td class="mono">' + esc(l.taskId || '—') + '</td><td class="mono">' + fmtTime(l.expiresAt) + '</td><td>' + esc(l.reason || '—') + '</td></tr>'),
+        '当前无活跃资源锁',
       );
       const broadcasts = collab.broadcastMessages || [];
       $('broadcastsBox').innerHTML = table(

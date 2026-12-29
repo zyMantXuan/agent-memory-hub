@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { MEMORY_CATEGORIES, MEMORY_KINDS, MEMORY_VISIBILITIES } from './store.js';
-import { MESSAGE_KINDS, TASK_STATUSES } from './collab.js';
+import { AGENT_PRESENCES, MESSAGE_KINDS, TASK_STATUSES } from './collab.js';
 
 const kindSchema = z.enum(MEMORY_KINDS);
 const categorySchema = z.enum(MEMORY_CATEGORIES);
 const visibilitySchema = z.enum(MEMORY_VISIBILITIES);
 const taskStatusSchema = z.enum(TASK_STATUSES);
 const messageKindSchema = z.enum(MESSAGE_KINDS);
+const presenceSchema = z.enum(AGENT_PRESENCES);
 const idSchema = z.string().min(1).max(200);
 const handoffSchema = z.record(z.string(), z.unknown());
 
@@ -33,6 +34,11 @@ function errorResult(error) {
     Object.assign(payload.error, {
       taskId: error.taskId,
       unmetDependencies: error.unmetDependencies,
+    });
+  } else if (error?.code === 'LOCK_HELD') {
+    Object.assign(payload.error, {
+      resourceKey: error.resourceKey,
+      current: error.current,
     });
   }
   return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }] };
@@ -367,6 +373,7 @@ export function registerHubTools(server, hub) {
       assigneeAgentId: z.string().max(80).optional().describe('Optional target agent id; omit to leave open for any agent to claim.'),
       dependsOn: z.array(idSchema).max(50).optional().describe('Task ids that must be done before this task can be claimed.'),
       relatedMemoryIds: z.array(idSchema).max(100).optional(),
+      requiredCapabilities: z.array(z.string().max(40)).max(20).optional().describe('Optional capability tags required to work on this task (e.g. ["code", "review"]).'),
       visibility: visibilitySchema.optional(),
       allowedAgents: z.array(z.string().max(80)).max(100).optional(),
       handoff: handoffSchema.optional(),
@@ -383,6 +390,8 @@ export function registerHubTools(server, hub) {
       status: taskStatusSchema.optional(),
       scope: z.string().max(120).optional(),
       assigneeAgentId: z.string().max(80).optional(),
+      requiredCapability: z.string().max(40).optional(),
+      matchMyCapabilities: z.boolean().optional().describe('Only return tasks whose requiredCapabilities are covered by the current agent.'),
       onlyMine: z.boolean().optional(),
       onlyClaimable: z.boolean().optional(),
       includeDone: z.boolean().optional(),
@@ -437,6 +446,7 @@ export function registerHubTools(server, hub) {
       assigneeAgentId: z.string().max(80).nullable().optional(),
       dependsOn: z.array(idSchema).max(50).optional(),
       relatedMemoryIds: z.array(idSchema).max(100).optional(),
+      requiredCapabilities: z.array(z.string().max(40)).max(20).optional(),
       resultSummary: z.string().max(20_000).nullable().optional(),
       resultMemoryIds: z.array(idSchema).max(100).optional(),
       handoff: handoffSchema.nullable().optional(),
@@ -459,6 +469,7 @@ export function registerHubTools(server, hub) {
       id: idSchema,
       expectedVersion: z.number().int().min(1),
       nextAssignee: z.string().max(80).nullable().optional(),
+      releaseLocks: z.boolean().optional().describe('Release your resource locks tied to this task (default true).'),
     }),
     writeAnnotations('Release a shared task'),
     (args) => textResult({ task: hub.releaseTask(args.id, args) }),
@@ -477,6 +488,7 @@ export function registerHubTools(server, hub) {
       submitForReview: z.boolean().optional(),
       handoffToAgent: z.string().max(80).optional().describe('Optional agent id to receive an automatic handoff/review inbox message.'),
       handoffNote: z.string().max(20_000).optional(),
+      releaseLocks: z.boolean().optional().describe('Release your resource locks tied to this task (default true).'),
     }),
     writeAnnotations('Complete a shared task'),
     (args) => textResult(hub.completeTask(args.id, args, args.expectedVersion)),
@@ -528,6 +540,84 @@ export function registerHubTools(server, hub) {
     (args) => {
       const ids = [...(args.messageIds ?? []), ...(args.messageId ? [args.messageId] : [])];
       return textResult(hub.ackMessage(ids));
+    },
+  );
+
+  // --- Phase 2: soft resource locks, agent capabilities & directory (schema v5) ---
+
+  register(
+    'acquire_lock',
+    'Acquire or renew a soft resource lock',
+    'Acquire an expiring soft lock on a file path, module or branch (e.g. "src/hub.js") before editing to avoid collisions with other agents. Returns a monotonic fencingToken. Fails with LOCK_HELD if another agent holds an active lease; takes over automatically after expiry.',
+    z.object({
+      resourceKey: z.string().min(1).max(300).describe('Normalized file path, module or branch name.'),
+      taskId: idSchema.optional().describe('Optional associated task id (auto-released when task completes).'),
+      scope: z.string().max(120).optional(),
+      reason: z.string().max(500).optional(),
+      ttlSeconds: z.number().int().min(10).max(86_400).optional().describe('Lease duration in seconds (default 900).'),
+    }),
+    writeAnnotations('Acquire a resource lock'),
+    (args) => textResult(hub.acquireLock(args.resourceKey, args)),
+  );
+
+  register(
+    'release_lock',
+    'Release a resource lock',
+    'Release a lock you hold by resourceKey, or release all your locks tied to a taskId. Setting force=true requires admin permission.',
+    z.object({
+      resourceKey: z.string().min(1).max(300).optional(),
+      taskId: idSchema.optional(),
+      force: z.boolean().optional(),
+    }),
+    writeAnnotations('Release a resource lock'),
+    (args) => textResult(hub.releaseLock(args)),
+  );
+
+  register(
+    'list_locks',
+    'List active resource locks',
+    'Inspect currently active resource locks across agents to see which files/modules are being edited.',
+    z.object({
+      scope: z.string().max(120).optional(),
+      holderAgentId: z.string().max(80).optional(),
+      taskId: idSchema.optional(),
+      includeExpired: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).default(50),
+    }),
+    readAnnotations('List resource locks'),
+    (args) => {
+      const locks = hub.listLocks(args);
+      return textResult({ count: locks.length, locks });
+    },
+  );
+
+  register(
+    'set_agent_status',
+    'Update current agent presence and capabilities',
+    'Update the authenticated agent’s own presence (idle/busy/blocked/offline), capability tags (e.g. ["code","review","test"]), currentTaskId and short statusNote.',
+    z.object({
+      presence: presenceSchema.optional(),
+      capabilities: z.array(z.string().max(40)).max(20).optional(),
+      currentTaskId: idSchema.nullable().optional(),
+      statusNote: z.string().max(300).nullable().optional(),
+    }),
+    writeAnnotations('Update agent status'),
+    (args) => textResult({ agent: hub.setAgentStatus(args) }),
+  );
+
+  register(
+    'list_agents_directory',
+    'List active agents and their capabilities',
+    'View the collaboration directory of active same-owner agents (id, name, capabilities, presence, currentTaskId, online status) for task routing and handoffs. Does not expose tokens or admin metadata.',
+    z.object({
+      capability: z.string().max(40).optional(),
+      presence: presenceSchema.optional(),
+      onlineOnly: z.boolean().optional(),
+    }),
+    readAnnotations('List agents directory'),
+    (args) => {
+      const agents = hub.listAgentsDirectory(args);
+      return textResult({ count: agents.length, agents });
     },
   );
 }

@@ -164,18 +164,20 @@ canSetAllowedAgents(principal, resource, allowedAgents)
 6. 为所有仍使用旧工具的本地 Agent 分配独立 token 并切换 MCP 配置；旧通道只保留只读/共享兼容并最终停用。
 7. 完成真实 Codex 读写验收、管理面板实测、文档与记忆回写；诚实标注 ChatGPT Web、语义检索等未实现项。
 
-## 9. 当前实现状态（2026-12-29 v0.4 / schema v4 更新）
+## 9. 当前实现状态（2026-12-29 v0.5 / schema v5 更新）
 
 已按本决策实现并在测试库及生产库验证：
 
-- **schema v4（2026-12-29 无损升级）**：在 schema v3（`visibility`、`owner_id`、`owner_agent_id`、`allowed_agents`、`embedding_models`、`memory_embeddings`）基础上新增 `tasks` 与 `agent_messages` 两张协作表，并通过备份副本验证 v3 → v4 零数据损失升级（`.backups/hub-v3-pre-v4-20261229/memory.db`）。
-- **多 Agent 协作闭环（Phase 1，`src/collab.js`）**：
-  - 共享任务板（`tasks`）：支持 DAG 依赖（`depends_on`）、优先级、结构化 `handoff`、乐观锁（`expectedVersion`）、`BEGIN IMMEDIATE` 原子抢单（`claim_task`）与超时租约自动接管（防 Agent 崩溃死锁）。
-  - 异步信箱（`agent_messages`）：支持点对点私信（严格仅收发双方可见，admin 不绕过）与全体广播（按 `read_by[agentId]` 各自独立已读状态）；`complete_task` 指定 `handoffToAgent` 时自动派发交接/评审消息。
-  - 新增 10 个 MCP 协作工具（共 25 个）及对应 `/api/tasks*`、`/api/inbox`、`/api/messages*` REST 接口；`/admin` 面板新增协作任务看板与广播消息视图。
-  - `src/recall.js` 自动召回 Hook 升级：在会话开始时按调用 Agent 身份同时注入相关记忆与未读交接消息/待办任务（严格隔离）。
+- **schema v5（2026-12-29 无损升级）**：在 schema v4（`tasks`、`agent_messages`）基础上新增 `resource_locks` 表，为 `agents` 增加 `capabilities`、`presence`、`current_task_id`、`status_note` 列，为 `tasks` 增加 `required_capabilities` 列；通过备份副本验证 v4 → v5 零数据损失升级（`.backups/hub-v4-pre-v5-20261229/memory.db`）。
+- **多 Agent 协作闭环（Phase 1 + Phase 2，`src/collab.js`）**：
+  - 共享任务板（`tasks`）：支持 DAG 依赖（`depends_on`）、`required_capabilities` 能力匹配、优先级、标准结构化 `handoff` 协议校验、乐观锁（`expectedVersion`）、`BEGIN IMMEDIATE` 原子抢单（`claim_task`）与超时租约自动接管（防 Agent 崩溃死锁）。
+  - 软资源锁（`resource_locks`）：防文件/模块并发踩踏，支持跨平台路径规范化、单调递增 `fencing_token`（超时接管时自增）、非持有人拒绝释放（`admin` 可强解并记审计）、以及 `complete_task` / `release_task` 自动释放关联任务锁。
+  - Agent 能力名录与状态：支持 `set_agent_status`（`presence` / `capabilities` / `currentTaskId` / `statusNote`）与 `list_agents_directory`（公开协作名录，不暴露权限与 token 统计）。
+  - 异步信箱（`agent_messages`）：支持点对点私信（严格仅收发双方可见，admin 不绕过）与全体广播（按 `read_by[agentId]` 各自独立已读状态）；`complete_task` 指定 `handoffToAgent` 时自动渲染标准 Handoff 摘要派发交接/评审消息。
+  - MCP 共 30 个认证工具（15 记忆 + 15 协作），HTTP API 配套 `/api/tasks*`、`/api/inbox`、`/api/messages*`、`/api/locks*`、`/api/directory`、`/api/agent/status`；`/admin` 面板新增协作任务看板、活跃资源锁、Agent 能力/状态与广播消息视图。
+  - `src/recall.js` 自动召回 Hook 升级：首轮自动按调用 Agent 身份注入相关记忆、未读交接消息、待办任务及他人持有的活跃资源锁提醒（严格隔离）。
 - `src/policy.js` 的 `MemoryPolicy`：能力权限 + 可见性策略统一检查；`readFilter(principal, alias)` 同时保护 `memories` 与 `tasks`。**admin 能力不自动绕过 private/restricted 可见性与点对点私信。**
-- 私有与受限隔离（含 semantic/hybrid 检索及协作任务/私信）、原子抢单/租约过期接管/依赖阻塞、乐观锁并发冲突、版本历史/恢复、审计、token 撤销、Embedding 注册/模型切换/reindex/硬删除清理/FTS5 降级、SQLite 备份恢复校验的自动化测试已覆盖（当前 `node --test` **25/25 通过**）。
+- 回归测试与 CI：`node --test` **28/28 通过**，并新增 `.github/workflows/ci.yml`（Ubuntu + Windows Node 24 矩阵测试 + 密钥/DB 静态安全检查）。
 - MCP stdio 已强制要求 Agent token；无 token 启动会拒绝。Codex、Claude Code、Antigravity、DeepSeek Harness 与 admin 都已有独立 agent_id、scoped permissions 和 token；各自配置已更新；自动召回按调用 Agent 的身份进行可见性过滤并改用 Hub 工具措辞。
 - 管理 HTTP API 和 `/admin` 面板已切到新 schema/visibility；面板明确显示当前只配置本地 Codex，不宣称 ChatGPT Web 已连接。
 - `src/embeddings.js` 已提供 `EmbeddingProvider`/`EmbeddingRegistry`/`OpenAIEmbeddingProvider`/`LocalEmbeddingProvider` 适配层与向量/Hybrid 工具；`src/store.js` 与 `src/hub.js` 已接入 `embedding_models`/`memory_embeddings` 持久化、原子模型切换、按 `content_hash` 增量/强制 reindex 和不可用自动降级回 FTS5。生产环境默认保持 `fts5_bm25_lexical`（未启用真实语义检索）。

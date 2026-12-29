@@ -91,6 +91,7 @@ test('authenticated MCP client gets the Hub tool surface and scoped permissions'
       'get_memory_stats', 'get_agent_info', 'health_check',
       'create_task', 'list_tasks', 'get_task', 'claim_task', 'update_task',
       'release_task', 'complete_task', 'send_message', 'get_inbox', 'ack_message',
+      'acquire_lock', 'release_lock', 'list_locks', 'set_agent_status', 'list_agents_directory',
     ]) assert.ok(names.has(name), `missing hub tool ${name}`);
     assert.equal(names.has('memory_remember'), false);
 
@@ -143,7 +144,7 @@ test('authenticated MCP client gets the Hub tool surface and scoped permissions'
 
     const health = callResult(await client.request('tools/call', { name: 'health_check', arguments: {} }));
     assert.equal(health.ok, true);
-    assert.equal(health.schemaVersion, 4);
+    assert.equal(health.schemaVersion, 5);
   } finally {
     client?.close();
     if (child && child.exitCode === null) {

@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node 24 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Secret & artifact safety check
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            let bad = 0;
+            function walk(dir) {
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (['node_modules', '.git', '.backups'].includes(e.name)) continue;
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) { walk(full); continue; }
+                const rel = path.relative('.', full).replaceAll('\\\\', '/');
+                if (/\.db(-wal|-shm)?$/.test(rel) || /-token\.txt$/.test(rel)) {
+                  console.error('FORBIDDEN_FILE:', rel);
+                  bad++;
+                  continue;
+                }
+                if (rel.startsWith('test/') || rel === '.github/workflows/ci.yml') continue;
+                const text = fs.readFileSync(full, 'utf8');
+                if (/amem_[A-Za-z0-9_-]{12,}/.test(text)) {
+                  console.error('SECRET_HIT(amem):', rel);
+                  bad++;
+                }
+                if (/sk-[A-Za-z0-9]{20,}/.test(text)) {
+                  console.error('SECRET_HIT(sk):', rel);
+                  bad++;
+                }
+              }
+            }
+            walk('.');
+            if (bad > 0) process.exit(1);
+            console.log('Safety check passed.');
+          "

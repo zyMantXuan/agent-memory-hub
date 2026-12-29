@@ -73,6 +73,7 @@ export function buildRecallContext(options = {}) {
 
     let unreadMessages = [];
     let activeTasks = [];
+    let otherLocks = [];
     const includeCollab = options.toolset === 'hub' && recallAgentId !== 'auto-recall' && options.includeCollab !== false;
     if (includeCollab) {
       const collab = new CollaborationStore(store);
@@ -104,10 +105,15 @@ export function buildRecallContext(options = {}) {
         }
       }
       activeTasks = [...taskMap.values()].slice(0, maxCollabTasks);
+      otherLocks = collab.listLocks({
+        scope: projectScope ?? undefined,
+        excludeHolder: recallAgentId,
+        limit: 4,
+      });
     }
 
-    if (memories.length === 0 && unreadMessages.length === 0 && activeTasks.length === 0) {
-      return { text: '', memories: [], unreadMessages: [], activeTasks: [] };
+    if (memories.length === 0 && unreadMessages.length === 0 && activeTasks.length === 0 && otherLocks.length === 0) {
+      return { text: '', memories: [], unreadMessages: [], activeTasks: [], otherLocks: [] };
     }
 
     const sections = [];
@@ -131,7 +137,7 @@ export function buildRecallContext(options = {}) {
       sections.push(lines.join('\n'));
     }
 
-    if (unreadMessages.length > 0 || activeTasks.length > 0) {
+    if (unreadMessages.length > 0 || activeTasks.length > 0 || otherLocks.length > 0) {
       const lines = [
         `[Multi-agent collaboration — pending items for ${recallAgentId}]`,
       ];
@@ -157,13 +163,22 @@ export function buildRecallContext(options = {}) {
           if (task.description) lines.push(`   ${snippet(task.description, 300)}`);
         });
       }
+      if (otherLocks.length > 0) {
+        lines.push(`Active resource locks held by other agents (${otherLocks.length} — avoid editing until released):`);
+        otherLocks.forEach((lock, index) => {
+          const reasonPart = lock.reason ? ` — ${snippet(lock.reason, 120)}` : '';
+          lines.push(
+            `${index + 1}. ${lock.resourceKey} (holder: ${lock.holderAgentId}; fencing #${lock.fencingToken}; expires: ${lock.expiresAt})${reasonPart}`,
+          );
+        });
+      }
       lines.push(
-        'Use get_inbox / ack_message to handle messages, and claim_task / update_task / complete_task to coordinate work.',
+        'Use get_inbox / ack_message to handle messages, claim_task / update_task / complete_task for tasks, and acquire_lock / release_lock before editing shared files.',
       );
       sections.push(lines.join('\n'));
     }
 
-    return { text: sections.join('\n\n'), memories, unreadMessages, activeTasks };
+    return { text: sections.join('\n\n'), memories, unreadMessages, activeTasks, otherLocks };
   } finally {
     store.close();
   }

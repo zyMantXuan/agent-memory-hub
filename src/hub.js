@@ -8,7 +8,13 @@ import {
 } from './store.js';
 import { DEFAULT_OWNER_ID, MemoryPolicy } from './policy.js';
 import { cosineSimilarity, embeddingModelId, mergeHybridResults } from './embeddings.js';
-import { CollaborationStore, taskResourceForRow } from './collab.js';
+import {
+  CollaborationStore,
+  formatHandoffBody,
+  normalizeCapabilities,
+  normalizePresence,
+  taskResourceForRow,
+} from './collab.js';
 
 const CATEGORY_DEFAULT_KIND = Object.freeze({
   User_Profile: 'fact',
@@ -811,11 +817,29 @@ export class SharedMemoryHub {
       permissions: parsePermissions(row.permissions),
       status: row.status,
       description: row.description,
+      capabilities: parseIds(row.capabilities),
+      presence: row.presence ?? 'idle',
+      currentTaskId: row.current_task_id ?? null,
+      statusNote: row.status_note ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       lastSeenAt: row.last_seen_at,
       online: Boolean(row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) <= ONLINE_WINDOW_MS),
       activeTokenCount: activeTokens,
+    };
+  }
+
+  _directoryAgent(row) {
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      capabilities: parseIds(row.capabilities),
+      presence: row.presence ?? 'idle',
+      currentTaskId: row.current_task_id ?? null,
+      statusNote: row.status_note ?? null,
+      lastSeenAt: row.last_seen_at,
+      online: Boolean(row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) <= ONLINE_WINDOW_MS),
     };
   }
 
@@ -833,14 +857,22 @@ export class SharedMemoryHub {
     const name = String(input.name ?? id).trim();
     if (!name) throw new Error('agent name must not be empty');
     const permissions = normalizePermissions(input.permissions);
+    const capabilities = normalizeCapabilities(input.capabilities, 'capabilities');
+    const presence = normalizePresence(input.presence, 'idle');
+    const statusNote = input.statusNote !== undefined && input.statusNote !== null
+      ? String(input.statusNote).trim().slice(0, 300) || null
+      : null;
     const now = nowIso();
     try {
       this.store.db
         .prepare(
-          `INSERT INTO agents (id, name, kind, permissions, status, description, created_at, updated_at, owner_id)
-           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+          `INSERT INTO agents (id, name, kind, permissions, status, description, created_at, updated_at, owner_id, capabilities, presence, status_note)
+           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, name, input.kind ?? 'local-agent', JSON.stringify(permissions), input.description ?? null, now, now, this.ownerId);
+        .run(
+          id, name, input.kind ?? 'local-agent', JSON.stringify(permissions), input.description ?? null,
+          now, now, this.ownerId, JSON.stringify(capabilities), presence, statusNote,
+        );
     } catch (error) {
       if (String(error.message).includes('UNIQUE')) throw new Error(`Agent already exists: ${id}`);
       throw error;
@@ -858,7 +890,7 @@ export class SharedMemoryHub {
       .prepare('SELECT * FROM agents WHERE id = ? AND owner_id = ?')
       .get(agentId, this.ownerId);
     if (!row) throw new Error(`Agent not found: ${agentId}`);
-    const allowed = new Set(['name', 'kind', 'permissions', 'status', 'description']);
+    const allowed = new Set(['name', 'kind', 'permissions', 'status', 'description', 'capabilities', 'presence', 'statusNote']);
     for (const key of Object.keys(patch)) {
       if (!allowed.has(key)) throw new Error(`Unsupported agent field: ${key}`);
     }
@@ -868,9 +900,18 @@ export class SharedMemoryHub {
     if (!['active', 'disabled'].includes(status)) throw new Error('agent status must be active or disabled');
     const permissions =
       patch.permissions !== undefined ? normalizePermissions(patch.permissions) : parsePermissions(row.permissions);
+    const capabilities =
+      patch.capabilities !== undefined ? normalizeCapabilities(patch.capabilities, 'capabilities') : parseIds(row.capabilities);
+    const presence =
+      patch.presence !== undefined ? normalizePresence(patch.presence, row.presence ?? 'idle') : (row.presence ?? 'idle');
+    const statusNote =
+      patch.statusNote !== undefined
+        ? (patch.statusNote === null ? null : String(patch.statusNote).trim().slice(0, 300) || null)
+        : row.status_note;
     this.store.db
       .prepare(
-        `UPDATE agents SET name = ?, kind = ?, permissions = ?, status = ?, description = ?, updated_at = ?
+        `UPDATE agents SET name = ?, kind = ?, permissions = ?, status = ?, description = ?,
+         capabilities = ?, presence = ?, status_note = ?, updated_at = ?
          WHERE id = ? AND owner_id = ?`,
       )
       .run(
@@ -879,6 +920,9 @@ export class SharedMemoryHub {
         JSON.stringify(permissions),
         status,
         patch.description !== undefined ? patch.description : row.description,
+        JSON.stringify(capabilities),
+        presence,
+        statusNote,
         nowIso(),
         agentId,
         this.ownerId,
@@ -1021,10 +1065,19 @@ export class SharedMemoryHub {
   listTasks(args = {}) {
     this._authorize('list');
     const assigneeAgentId = args.onlyMine ? this.auth.agentId : args.assigneeAgentId;
+    let matchCapabilities;
+    if (args.matchMyCapabilities) {
+      const me = this.store.db
+        .prepare('SELECT capabilities FROM agents WHERE id = ? AND owner_id = ?')
+        .get(this.auth.agentId, this.ownerId);
+      matchCapabilities = me ? parseIds(me.capabilities) : [];
+    }
     return this.collab.listTasks({
       status: args.status,
       scope: args.scope,
       assigneeAgentId,
+      requiredCapability: args.requiredCapability,
+      matchCapabilities,
       onlyClaimable: Boolean(args.onlyClaimable),
       includeDone: Boolean(args.includeDone),
       limit: args.limit,
@@ -1081,6 +1134,7 @@ export class SharedMemoryHub {
       actor: this.auth.agentId,
       expectedVersion: options.expectedVersion,
       nextAssignee,
+      releaseLocks: options.releaseLocks,
     });
   }
 
@@ -1096,6 +1150,7 @@ export class SharedMemoryHub {
         handoff: input.handoff,
         submitForReview: Boolean(input.submitForReview),
         handoffToAgent,
+        releaseLocks: input.releaseLocks,
       },
       { expectedVersion, actor: this.auth.agentId },
     );
@@ -1104,7 +1159,8 @@ export class SharedMemoryHub {
     if (handoffToAgent) {
       const kind = input.submitForReview ? 'review' : 'handoff';
       const subject = `${input.submitForReview ? '[Review]' : '[Handoff]'} ${task.title}`;
-      const body = input.handoffNote?.trim() || input.resultSummary?.trim() || `Task "${task.title}" updated to ${task.status}.`;
+      const fallbackBody = input.handoffNote?.trim() || input.resultSummary?.trim() || `Task "${task.title}" updated to ${task.status}.`;
+      const body = task.handoff ? formatHandoffBody(task.handoff, fallbackBody) : fallbackBody;
       handoffMessage = this.collab.sendMessage(
         {
           toAgentId: handoffToAgent,
@@ -1123,6 +1179,121 @@ export class SharedMemoryHub {
       );
     }
     return { task, handoffMessage };
+  }
+
+  setAgentStatus(patch = {}) {
+    this._refreshAuth();
+    const row = this.store.db
+      .prepare('SELECT * FROM agents WHERE id = ? AND owner_id = ?')
+      .get(this.auth.agentId, this.ownerId);
+    if (!row) throw badRequest(`Agent record not found for current principal: ${this.auth.agentId}`);
+
+    const capabilities = patch.capabilities !== undefined
+      ? normalizeCapabilities(patch.capabilities, 'capabilities')
+      : parseIds(row.capabilities);
+    const presence = patch.presence !== undefined
+      ? normalizePresence(patch.presence, row.presence ?? 'idle')
+      : (row.presence ?? 'idle');
+    let currentTaskId = row.current_task_id ?? null;
+    if (patch.currentTaskId !== undefined) {
+      if (patch.currentTaskId === null || String(patch.currentTaskId).trim() === '') {
+        currentTaskId = null;
+      } else {
+        const taskRaw = this.collab.getTaskRaw(patch.currentTaskId);
+        if (!taskRaw) throw badRequest(`currentTaskId references unknown task: ${patch.currentTaskId}`);
+        this._authorize('read', taskResourceForRow(taskRaw, this.ownerId));
+        currentTaskId = taskRaw.id;
+      }
+    }
+    const statusNote = patch.statusNote !== undefined
+      ? (patch.statusNote === null ? null : String(patch.statusNote).trim().slice(0, 300) || null)
+      : row.status_note;
+    const now = nowIso();
+    this.store.db
+      .prepare(
+        `UPDATE agents
+         SET capabilities = ?, presence = ?, current_task_id = ?, status_note = ?, updated_at = ?, last_seen_at = ?
+         WHERE id = ? AND owner_id = ?`,
+      )
+      .run(JSON.stringify(capabilities), presence, currentTaskId, statusNote, now, now, this.auth.agentId, this.ownerId);
+    this.store._event('agent.status', this.auth.agentId, 1, this.auth.agentId, {
+      presence,
+      capabilities,
+      currentTaskId,
+    });
+    this.store._audit('agent.status', this.auth.agentId, { presence, capabilities, currentTaskId }, { actor: this.auth.agentId });
+    return this.getAgentInfo();
+  }
+
+  listAgentsDirectory(args = {}) {
+    this._authorize('list');
+    const rows = this.store.db
+      .prepare("SELECT * FROM agents WHERE owner_id = ? AND status = 'active' ORDER BY id")
+      .all(this.ownerId);
+    let agents = rows.map((row) => this._directoryAgent(row));
+    if (args.capability !== undefined && args.capability !== null && String(args.capability).trim() !== '') {
+      const cap = normalizeCapabilities([args.capability], 'capability')[0];
+      agents = agents.filter((a) => a.capabilities.includes(cap));
+    }
+    if (args.presence !== undefined && args.presence !== null && String(args.presence).trim() !== '') {
+      const p = normalizePresence(args.presence);
+      agents = agents.filter((a) => a.presence === p);
+    }
+    if (args.onlineOnly) {
+      agents = agents.filter((a) => a.online);
+    }
+    return agents;
+  }
+
+  acquireLock(resourceKey, options = {}) {
+    this._authorize('update', {
+      ownerId: this.auth.ownerId,
+      ownerAgentId: this.auth.agentId,
+      visibility: 'global',
+      allowedAgents: [],
+    });
+    if (options.taskId) {
+      const taskRaw = this.collab.getTaskRaw(options.taskId);
+      if (!taskRaw) throw badRequest(`taskId references unknown task: ${options.taskId}`);
+      this._authorize('read', taskResourceForRow(taskRaw, this.ownerId));
+    }
+    return this.collab.acquireLock(resourceKey, {
+      actor: this.auth.agentId,
+      taskId: options.taskId,
+      scope: options.scope,
+      reason: options.reason,
+      ttlSeconds: options.ttlSeconds,
+    });
+  }
+
+  releaseLock(options = {}) {
+    this._authorize('update', {
+      ownerId: this.auth.ownerId,
+      ownerAgentId: this.auth.agentId,
+      visibility: 'global',
+      allowedAgents: [],
+    });
+    const force = Boolean(options.force);
+    if (force && !this.auth.isAdmin && !this.auth.trustedLocal) {
+      this._forbid('Only admin may force-release another agent lock', 'lock.force_release', options.resourceKey ?? options.taskId ?? null);
+    }
+    return this.collab.releaseLock({
+      actor: this.auth.agentId,
+      resourceKey: options.resourceKey,
+      taskId: options.taskId,
+      force,
+    });
+  }
+
+  listLocks(args = {}) {
+    this._authorize('list');
+    return this.collab.listLocks({
+      scope: args.scope,
+      holderAgentId: args.holderAgentId,
+      taskId: args.taskId,
+      includeExpired: Boolean(args.includeExpired),
+      limit: args.limit,
+    });
   }
 
   sendMessage(input = {}) {

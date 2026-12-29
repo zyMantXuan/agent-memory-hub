@@ -27,16 +27,34 @@ export const MESSAGE_KINDS = Object.freeze([
   'info',
 ]);
 
+export const AGENT_PRESENCES = Object.freeze([
+  'idle',
+  'busy',
+  'blocked',
+  'offline',
+]);
+
+export const HANDOFF_TEST_STATUSES = Object.freeze([
+  'passed',
+  'failed',
+  'not_run',
+  'partial',
+]);
+
 const TASK_STATUS_SET = new Set(TASK_STATUSES);
 const MESSAGE_KIND_SET = new Set(MESSAGE_KINDS);
 const VISIBILITY_SET = new Set(MEMORY_VISIBILITIES);
+const PRESENCE_SET = new Set(AGENT_PRESENCES);
+const TEST_STATUS_SET = new Set(HANDOFF_TEST_STATUSES);
 const TITLE_MAX = 200;
 const DESCRIPTION_MAX = 20_000;
 const SCOPE_MAX = 120;
 const SUBJECT_MAX = 200;
 const BODY_MAX = 20_000;
 const RESULT_MAX = 20_000;
+const RESOURCE_KEY_MAX = 300;
 const DEFAULT_LEASE_SECONDS = 1800;
+const DEFAULT_LOCK_TTL_SECONDS = 900;
 const MIN_LEASE_SECONDS = 10;
 const MAX_LEASE_SECONDS = 86_400;
 
@@ -74,6 +92,47 @@ function parseJsonObject(value, fallback = null) {
   } catch {
     return fallback;
   }
+}
+
+export function normalizeCapabilities(value, field = 'capabilities') {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw badRequest(`${field} must be an array of capability tags`);
+  const list = [];
+  for (const raw of value) {
+    if (raw === undefined || raw === null) continue;
+    const cap = String(raw).trim().toLowerCase().replace(/\s+/g, '-');
+    if (!cap) continue;
+    if (!/^[a-z0-9][a-z0-9._-]{0,39}$/.test(cap)) {
+      throw badRequest(`Invalid capability tag "${raw}" in ${field}`);
+    }
+    if (!list.includes(cap)) list.push(cap);
+  }
+  if (list.length > 20) throw badRequest(`${field} supports at most 20 tags`);
+  return list;
+}
+
+export function normalizePresence(value, fallback = 'idle') {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const presence = String(value).trim().toLowerCase();
+  if (!PRESENCE_SET.has(presence)) {
+    throw badRequest(`Invalid presence "${value}". Expected one of: ${AGENT_PRESENCES.join(', ')}`);
+  }
+  return presence;
+}
+
+export function normalizeResourceKey(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) throw badRequest('resourceKey is required and must not be empty');
+  const cleaned = raw
+    .replaceAll('\\', '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  if (!cleaned) throw badRequest('resourceKey must not be empty');
+  if (cleaned.length > RESOURCE_KEY_MAX) {
+    throw badRequest(`resourceKey is too long (max ${RESOURCE_KEY_MAX})`);
+  }
+  return cleaned;
 }
 
 function normalizeTaskStatus(value, fallback = 'open') {
@@ -150,6 +209,19 @@ function normalizeIdList(value, field, maxItems = 50) {
   return ids;
 }
 
+function normalizeStringList(value, field, maxItems = 50, maxItemLength = 500) {
+  if (!Array.isArray(value)) throw badRequest(`handoff.${field} must be an array of strings`);
+  const list = [];
+  for (const raw of value) {
+    const item = String(raw ?? '').trim();
+    if (!item) continue;
+    if (item.length > maxItemLength) throw badRequest(`handoff.${field} item is too long (max ${maxItemLength})`);
+    list.push(item);
+  }
+  if (list.length > maxItems) throw badRequest(`handoff.${field} supports at most ${maxItems} items`);
+  return list;
+}
+
 function normalizeOptionalAgentId(value, field = 'agentId') {
   if (value === undefined || value === null || String(value).trim() === '') return null;
   const id = String(value).trim().toLowerCase();
@@ -159,21 +231,75 @@ function normalizeOptionalAgentId(value, field = 'agentId') {
   return id;
 }
 
-function normalizeHandoff(value) {
+/**
+ * Validate and normalize a structured handoff packet while remaining backward
+ * compatible with custom extra properties.
+ */
+export function normalizeHandoff(value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw badRequest('handoff must be a JSON object');
   }
-  const serialized = JSON.stringify(value);
+  const normalized = { ...value };
+  if (normalized.summary !== undefined && normalized.summary !== null) {
+    normalized.summary = normalizeText(normalized.summary, 'handoff.summary', 4000, false);
+  }
+  if (normalized.completed !== undefined && normalized.completed !== null) {
+    normalized.completed = normalizeStringList(normalized.completed, 'completed', 50);
+  }
+  if (normalized.filesChanged !== undefined && normalized.filesChanged !== null) {
+    normalized.filesChanged = normalizeStringList(normalized.filesChanged, 'filesChanged', 200, 300)
+      .map((f) => f.replaceAll('\\', '/'));
+  }
+  if (normalized.testStatus !== undefined && normalized.testStatus !== null) {
+    const st = String(normalized.testStatus).trim().toLowerCase();
+    if (!TEST_STATUS_SET.has(st)) {
+      throw badRequest(`Invalid handoff.testStatus "${normalized.testStatus}". Expected one of: ${HANDOFF_TEST_STATUSES.join(', ')}`);
+    }
+    normalized.testStatus = st;
+  }
+  if (normalized.blockers !== undefined && normalized.blockers !== null) {
+    normalized.blockers = normalizeStringList(normalized.blockers, 'blockers', 50);
+  }
+  if (normalized.nextSteps !== undefined && normalized.nextSteps !== null) {
+    normalized.nextSteps = normalizeStringList(normalized.nextSteps, 'nextSteps', 50);
+  }
+  if (normalized.memoryIds !== undefined && normalized.memoryIds !== null) {
+    normalized.memoryIds = normalizeIdList(normalized.memoryIds, 'handoff.memoryIds', 100);
+  }
+  const serialized = JSON.stringify(normalized);
   if (serialized.length > 20_000) throw badRequest('handoff payload is too large (max 20 KB)');
-  return value;
+  return normalized;
 }
 
-function normalizeLeaseSeconds(value) {
-  if (value === undefined || value === null) return DEFAULT_LEASE_SECONDS;
+export function formatHandoffBody(handoff, fallbackText) {
+  if (!handoff || typeof handoff !== 'object') return fallbackText;
+  const parts = [];
+  if (handoff.summary) parts.push(`Summary: ${handoff.summary}`);
+  else if (fallbackText) parts.push(fallbackText);
+  if (Array.isArray(handoff.completed) && handoff.completed.length) {
+    parts.push(`Completed: ${handoff.completed.join('; ')}`);
+  }
+  if (Array.isArray(handoff.filesChanged) && handoff.filesChanged.length) {
+    parts.push(`Files changed: ${handoff.filesChanged.join(', ')}`);
+  }
+  if (handoff.testStatus) {
+    parts.push(`Test status: ${handoff.testStatus}`);
+  }
+  if (Array.isArray(handoff.blockers) && handoff.blockers.length) {
+    parts.push(`Blockers: ${handoff.blockers.join('; ')}`);
+  }
+  if (Array.isArray(handoff.nextSteps) && handoff.nextSteps.length) {
+    parts.push(`Next steps: ${handoff.nextSteps.join('; ')}`);
+  }
+  return parts.length ? parts.join('\n') : fallbackText;
+}
+
+function normalizeLeaseSeconds(value, fallback = DEFAULT_LEASE_SECONDS) {
+  if (value === undefined || value === null) return fallback;
   const seconds = Number(value);
   if (!Number.isFinite(seconds) || seconds < MIN_LEASE_SECONDS || seconds > MAX_LEASE_SECONDS) {
-    throw badRequest(`leaseSeconds must be between ${MIN_LEASE_SECONDS} and ${MAX_LEASE_SECONDS}`);
+    throw badRequest(`duration must be between ${MIN_LEASE_SECONDS} and ${MAX_LEASE_SECONDS} seconds`);
   }
   return Math.floor(seconds);
 }
@@ -230,6 +356,7 @@ function rowToTask(row, extra = {}) {
     allowedAgents: parseJsonArray(row.allowed_agents),
     dependsOn: parseJsonArray(row.depends_on),
     relatedMemoryIds: parseJsonArray(row.related_memory_ids),
+    requiredCapabilities: parseJsonArray(row.required_capabilities),
     resultSummary: row.result_summary ?? null,
     resultMemoryIds: parseJsonArray(row.result_memory_ids),
     handoff: parseJsonObject(row.handoff, null),
@@ -265,10 +392,29 @@ function rowToMessage(row, viewerAgentId = null) {
   };
 }
 
+function rowToLock(row) {
+  if (!row) return null;
+  const now = nowIso();
+  return {
+    resourceKey: row.resource_key,
+    ownerId: row.owner_id,
+    holderAgentId: row.holder_agent_id,
+    taskId: row.task_id ?? null,
+    scope: row.scope ?? 'global',
+    reason: row.reason ?? null,
+    fencingToken: Number(row.fencing_token ?? 1),
+    acquiredAt: row.acquired_at,
+    expiresAt: row.expires_at,
+    expired: row.expires_at <= now,
+    updatedAt: row.updated_at,
+  };
+}
+
 /**
  * Multi-agent collaboration storage operating on the same SQLite database
- * (schema v4) as AgentMemory. Provides shared task board with atomic claim +
- * lease semantics and an async inbox for cross-agent handoffs.
+ * (schema v5) as AgentMemory. Provides shared task board with atomic claim +
+ * lease semantics, async inbox for cross-agent handoffs, and fencing-token
+ * soft resource locks to prevent concurrent file/module collisions.
  */
 export class CollaborationStore {
   constructor(store) {
@@ -322,6 +468,7 @@ export class CollaborationStore {
     const allowedAgents = visibility === 'restricted' ? (input.allowedAgents ?? []) : [];
     const dependsOn = normalizeIdList(input.dependsOn, 'dependsOn', 50);
     const relatedMemoryIds = normalizeIdList(input.relatedMemoryIds, 'relatedMemoryIds', 100);
+    const requiredCapabilities = normalizeCapabilities(input.requiredCapabilities, 'requiredCapabilities');
     const handoff = normalizeHandoff(input.handoff);
     const now = nowIso();
     const id = crypto.randomUUID();
@@ -336,8 +483,8 @@ export class CollaborationStore {
           `INSERT INTO tasks
            (id, owner_id, owner_agent_id, title, description, scope, status, priority,
             assignee_agent_id, visibility, allowed_agents, depends_on, related_memory_ids,
-            handoff, version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+            required_capabilities, handoff, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         )
         .run(
           id,
@@ -352,6 +499,7 @@ export class CollaborationStore {
           JSON.stringify(allowedAgents),
           JSON.stringify(dependsOn),
           JSON.stringify(relatedMemoryIds),
+          JSON.stringify(requiredCapabilities),
           handoff ? JSON.stringify(handoff) : null,
           now,
           now,
@@ -363,6 +511,7 @@ export class CollaborationStore {
         priority,
         assigneeAgentId,
         visibility,
+        requiredCapabilities,
       });
       this.store._audit('task.create', id, { scope, priority, assigneeAgentId, visibility }, { actor: ownerAgentId });
       return this._formatTaskWithDeps(created);
@@ -377,7 +526,8 @@ export class CollaborationStore {
         .prepare('SELECT COUNT(*) AS count FROM agent_messages WHERE owner_id = ? AND task_id = ?')
         .get(this.ownerId, row.id).count,
     );
-    return { ...this._formatTaskWithDeps(row), messageCount: msgCount };
+    const locks = this.listLocks({ taskId: row.id });
+    return { ...this._formatTaskWithDeps(row), messageCount: msgCount, activeLocks: locks };
   }
 
   listTasks(options = {}) {
@@ -405,6 +555,11 @@ export class CollaborationStore {
       conditions.push('t.assignee_agent_id = ?');
       params.push(normalizeOptionalAgentId(options.assigneeAgentId, 'assigneeAgentId'));
     }
+    if (options.requiredCapability !== undefined && options.requiredCapability !== null && String(options.requiredCapability).trim() !== '') {
+      const cap = normalizeCapabilities([options.requiredCapability], 'requiredCapability')[0];
+      conditions.push('EXISTS (SELECT 1 FROM json_each(t.required_capabilities) WHERE value = ?)');
+      params.push(cap);
+    }
     if (options.onlyClaimable && options.viewerAgentId) {
       const now = nowIso();
       conditions.push(
@@ -423,6 +578,13 @@ export class CollaborationStore {
     if (options.onlyClaimable) {
       tasks = tasks.filter((task) => task.unmetDependencies.length === 0);
     }
+    if (Array.isArray(options.matchCapabilities)) {
+      const capSet = new Set(options.matchCapabilities);
+      tasks = tasks.filter((task) =>
+        task.requiredCapabilities.length === 0 ||
+        task.requiredCapabilities.every((req) => capSet.has(req)),
+      );
+    }
     return tasks;
   }
 
@@ -433,7 +595,7 @@ export class CollaborationStore {
   claimTask(id, options = {}) {
     const actor = options.actor;
     if (!actor) throw badRequest('actor is required');
-    const leaseSeconds = normalizeLeaseSeconds(options.leaseSeconds);
+    const leaseSeconds = normalizeLeaseSeconds(options.leaseSeconds, DEFAULT_LEASE_SECONDS);
 
     return this.store._tx(() => {
       const existing = this.getTaskRaw(id);
@@ -540,8 +702,8 @@ export class CollaborationStore {
     }
     const allowed = new Set([
       'title', 'description', 'scope', 'status', 'priority', 'assigneeAgentId',
-      'dependsOn', 'relatedMemoryIds', 'resultSummary', 'resultMemoryIds',
-      'handoff', 'visibility', 'allowedAgents', 'leaseSeconds',
+      'dependsOn', 'relatedMemoryIds', 'requiredCapabilities', 'resultSummary',
+      'resultMemoryIds', 'handoff', 'visibility', 'allowedAgents', 'leaseSeconds',
     ]);
     for (const key of Object.keys(patch)) {
       if (!allowed.has(key)) throw badRequest(`Unsupported task field: ${key}`);
@@ -584,6 +746,9 @@ export class CollaborationStore {
       const relatedMemoryIds = patch.relatedMemoryIds !== undefined
         ? normalizeIdList(patch.relatedMemoryIds, 'relatedMemoryIds', 100)
         : parseJsonArray(existing.related_memory_ids);
+      const requiredCapabilities = patch.requiredCapabilities !== undefined
+        ? normalizeCapabilities(patch.requiredCapabilities, 'requiredCapabilities')
+        : parseJsonArray(existing.required_capabilities);
       const resultSummary = patch.resultSummary !== undefined
         ? (patch.resultSummary === null ? null : normalizeText(patch.resultSummary, 'resultSummary', RESULT_MAX, false))
         : existing.result_summary;
@@ -617,9 +782,9 @@ export class CollaborationStore {
           `UPDATE tasks
            SET title = ?, description = ?, scope = ?, status = ?, priority = ?,
                assignee_agent_id = ?, visibility = ?, allowed_agents = ?,
-               depends_on = ?, related_memory_ids = ?, result_summary = ?,
-               result_memory_ids = ?, handoff = ?, lease_expires_at = ?,
-               version = ?, updated_at = ?, completed_at = ?
+               depends_on = ?, related_memory_ids = ?, required_capabilities = ?,
+               result_summary = ?, result_memory_ids = ?, handoff = ?,
+               lease_expires_at = ?, version = ?, updated_at = ?, completed_at = ?
            WHERE id = ? AND owner_id = ?`,
         )
         .run(
@@ -633,6 +798,7 @@ export class CollaborationStore {
           JSON.stringify(allowedAgents),
           JSON.stringify(dependsOn),
           JSON.stringify(relatedMemoryIds),
+          JSON.stringify(requiredCapabilities),
           resultSummary,
           JSON.stringify(resultMemoryIds),
           handoff ? JSON.stringify(handoff) : null,
@@ -673,11 +839,15 @@ export class CollaborationStore {
       error.code = 'FORBIDDEN';
       throw error;
     }
-    return this.updateTask(
+    const task = this.updateTask(
       id,
       { status: 'open', assigneeAgentId: nextAssignee },
       { expectedVersion: options.expectedVersion, actor, action: 'task.release' },
     );
+    if (options.releaseLocks !== false) {
+      this.releaseLocksForTask(id, actor);
+    }
+    return task;
   }
 
   completeTask(id, input = {}, options = {}) {
@@ -693,12 +863,203 @@ export class CollaborationStore {
     if (submitForReview && input.handoffToAgent) {
       patch.assigneeAgentId = input.handoffToAgent;
     }
-    return this.updateTask(id, patch, {
+    const task = this.updateTask(id, patch, {
       expectedVersion: options.expectedVersion,
       actor,
       action: submitForReview ? 'task.submit_review' : 'task.complete',
     });
+    if (input.releaseLocks !== false) {
+      this.releaseLocksForTask(id, actor);
+    }
+    return task;
   }
+
+  // --- Soft Resource Locks with Monotonic Fencing Tokens ---
+
+  acquireLock(resourceKey, options = {}) {
+    const actor = options.actor;
+    if (!actor) throw badRequest('actor is required');
+    const key = normalizeResourceKey(resourceKey);
+    const ttlSeconds = normalizeLeaseSeconds(options.ttlSeconds, DEFAULT_LOCK_TTL_SECONDS);
+    const scope = normalizeScope(options.scope, 'global');
+    const reason = options.reason !== undefined && options.reason !== null
+      ? normalizeText(options.reason, 'reason', 500, false) || null
+      : null;
+    const taskId = options.taskId !== undefined && options.taskId !== null && String(options.taskId).trim() !== ''
+      ? String(options.taskId).trim()
+      : null;
+
+    return this.store._tx(() => {
+      if (taskId) {
+        const task = this.getTaskRaw(taskId);
+        if (!task) throw badRequest(`taskId references unknown task: ${taskId}`);
+      }
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + ttlSeconds * 1000).toISOString();
+      const existing = this.db
+        .prepare('SELECT * FROM resource_locks WHERE owner_id = ? AND resource_key = ?')
+        .get(this.ownerId, key);
+
+      let renewed = false;
+      let takeover = false;
+      let fencingToken = 1;
+
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO resource_locks
+             (resource_key, owner_id, holder_agent_id, task_id, scope, reason, fencing_token, acquired_at, expires_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+          )
+          .run(key, this.ownerId, actor, taskId, scope, reason, now, expiresAt, now);
+      } else if (existing.holder_agent_id === actor) {
+        renewed = true;
+        fencingToken = Number(existing.fencing_token ?? 1);
+        this.db
+          .prepare(
+            `UPDATE resource_locks
+             SET task_id = COALESCE(?, task_id), scope = ?, reason = COALESCE(?, reason),
+                 expires_at = ?, updated_at = ?
+             WHERE owner_id = ? AND resource_key = ?`,
+          )
+          .run(taskId, scope, reason, expiresAt, now, this.ownerId, key);
+      } else if (existing.expires_at <= now) {
+        takeover = true;
+        fencingToken = Number(existing.fencing_token ?? 1) + 1;
+        this.db
+          .prepare(
+            `UPDATE resource_locks
+             SET holder_agent_id = ?, task_id = ?, scope = ?, reason = ?,
+                 fencing_token = ?, acquired_at = ?, expires_at = ?, updated_at = ?
+             WHERE owner_id = ? AND resource_key = ?`,
+          )
+          .run(actor, taskId, scope, reason, fencingToken, now, expiresAt, now, this.ownerId, key);
+      } else {
+        const error = new Error(
+          `Resource "${key}" is locked by ${existing.holder_agent_id} until ${existing.expires_at}`,
+        );
+        error.code = 'LOCK_HELD';
+        error.resourceKey = key;
+        error.current = rowToLock(existing);
+        throw error;
+      }
+
+      const row = this.db
+        .prepare('SELECT * FROM resource_locks WHERE owner_id = ? AND resource_key = ?')
+        .get(this.ownerId, key);
+      const lock = rowToLock(row);
+      this.store._event('lock.acquired', key, fencingToken, actor, {
+        taskId: lock.taskId,
+        scope: lock.scope,
+        expiresAt: lock.expiresAt,
+        renewed,
+        takeover,
+      });
+      this.store._audit('lock.acquire', key, {
+        fencingToken,
+        ttlSeconds,
+        renewed,
+        takeover,
+        taskId: lock.taskId,
+      }, { actor });
+      return { lock, fencingToken, renewed, takeover };
+    });
+  }
+
+  releaseLock(options = {}) {
+    const actor = options.actor;
+    if (!actor) throw badRequest('actor is required');
+    const force = Boolean(options.force);
+
+    if (options.taskId && !options.resourceKey) {
+      return this.releaseLocksForTask(String(options.taskId).trim(), actor, force);
+    }
+
+    const key = normalizeResourceKey(options.resourceKey);
+    return this.store._tx(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM resource_locks WHERE owner_id = ? AND resource_key = ?')
+        .get(this.ownerId, key);
+      if (!existing) return { released: 0, resourceKeys: [] };
+      const now = nowIso();
+      const expired = existing.expires_at <= now;
+      if (existing.holder_agent_id !== actor && !force && !expired) {
+        const error = new Error(`Lock "${key}" is held by ${existing.holder_agent_id}; only holder or admin (force) may release`);
+        error.code = 'FORBIDDEN';
+        throw error;
+      }
+      this.db
+        .prepare('DELETE FROM resource_locks WHERE owner_id = ? AND resource_key = ?')
+        .run(this.ownerId, key);
+      this.store._event('lock.released', key, Number(existing.fencing_token ?? 1), actor, {
+        previousHolder: existing.holder_agent_id,
+        force,
+      });
+      this.store._audit('lock.release', key, { previousHolder: existing.holder_agent_id, force }, { actor });
+      return { released: 1, resourceKeys: [key] };
+    });
+  }
+
+  releaseLocksForTask(taskId, actor, force = false) {
+    const tid = String(taskId ?? '').trim();
+    if (!tid) return { released: 0, resourceKeys: [] };
+    return this.store._tx(() => {
+      const rows = force
+        ? this.db
+            .prepare('SELECT * FROM resource_locks WHERE owner_id = ? AND task_id = ?')
+            .all(this.ownerId, tid)
+        : this.db
+            .prepare('SELECT * FROM resource_locks WHERE owner_id = ? AND task_id = ? AND holder_agent_id = ?')
+            .all(this.ownerId, tid, actor);
+      if (rows.length === 0) return { released: 0, resourceKeys: [] };
+      const del = this.db.prepare('DELETE FROM resource_locks WHERE owner_id = ? AND resource_key = ?');
+      const keys = [];
+      for (const row of rows) {
+        del.run(this.ownerId, row.resource_key);
+        keys.push(row.resource_key);
+        this.store._event('lock.released', row.resource_key, Number(row.fencing_token ?? 1), actor, {
+          taskId: tid,
+          previousHolder: row.holder_agent_id,
+          force,
+        });
+      }
+      this.store._audit('lock.release', tid, { count: keys.length, force }, { actor });
+      return { released: keys.length, resourceKeys: keys };
+    });
+  }
+
+  listLocks(options = {}) {
+    const limit = normalizeLimit(options.limit ?? 50, 50, 200);
+    const conditions = ['owner_id = ?'];
+    const params = [this.ownerId];
+    if (!options.includeExpired) {
+      conditions.push('expires_at > ?');
+      params.push(nowIso());
+    }
+    if (options.scope !== undefined && options.scope !== null && String(options.scope).trim() !== '') {
+      conditions.push('scope = ?');
+      params.push(normalizeScope(options.scope));
+    }
+    if (options.holderAgentId !== undefined && options.holderAgentId !== null && String(options.holderAgentId).trim() !== '') {
+      conditions.push('holder_agent_id = ?');
+      params.push(normalizeOptionalAgentId(options.holderAgentId, 'holderAgentId'));
+    }
+    if (options.excludeHolder) {
+      conditions.push('holder_agent_id <> ?');
+      params.push(normalizeOptionalAgentId(options.excludeHolder, 'excludeHolder'));
+    }
+    if (options.taskId !== undefined && options.taskId !== null && String(options.taskId).trim() !== '') {
+      conditions.push('task_id = ?');
+      params.push(String(options.taskId).trim());
+    }
+    return this.db
+      .prepare(`SELECT * FROM resource_locks WHERE ${conditions.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, limit)
+      .map(rowToLock);
+  }
+
+  // --- Async Agent Inbox ---
 
   sendMessage(input = {}, options = {}) {
     const fromAgentId = options.actor;
@@ -744,7 +1105,6 @@ export class CollaborationStore {
         taskId,
         kind,
       });
-      // Do not store message body in audit_log to limit sensitive data spread.
       this.store._audit('message.send', id, { toAgentId, taskId, kind }, { actor: fromAgentId });
       return rowToMessage(row, fromAgentId);
     });
@@ -851,6 +1211,7 @@ export class CollaborationStore {
       .prepare('SELECT * FROM agent_messages WHERE owner_id = ? AND to_agent_id IS NULL ORDER BY created_at DESC LIMIT 15')
       .all(this.ownerId)
       .map((row) => rowToMessage(row, options.viewerAgentId ?? null));
+    const activeLocks = this.listLocks({ limit: 30 });
 
     return {
       taskCounts: counts,
@@ -860,6 +1221,8 @@ export class CollaborationStore {
       recentCompleted,
       messageTotal,
       broadcastMessages,
+      activeLocks,
+      activeLockCount: activeLocks.length,
     };
   }
 }

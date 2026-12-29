@@ -468,7 +468,11 @@ export class AgentMemory {
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           last_seen_at TEXT,
-          owner_id TEXT NOT NULL DEFAULT 'local-user'
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          capabilities TEXT NOT NULL DEFAULT '[]',
+          presence TEXT NOT NULL DEFAULT 'idle',
+          current_task_id TEXT,
+          status_note TEXT
         );
         CREATE TABLE IF NOT EXISTS agent_tokens (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -515,6 +519,7 @@ export class AgentMemory {
           related_memory_ids TEXT NOT NULL DEFAULT '[]',
           result_summary TEXT,
           result_memory_ids TEXT NOT NULL DEFAULT '[]',
+          required_capabilities TEXT NOT NULL DEFAULT '[]',
           handoff TEXT,
           lease_expires_at TEXT,
           version INTEGER NOT NULL DEFAULT 1,
@@ -540,6 +545,22 @@ export class AgentMemory {
         );
         CREATE INDEX IF NOT EXISTS idx_messages_owner_to ON agent_messages(owner_id, to_agent_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_task ON agent_messages(owner_id, task_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS resource_locks (
+          resource_key TEXT NOT NULL,
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          holder_agent_id TEXT NOT NULL,
+          task_id TEXT,
+          scope TEXT NOT NULL DEFAULT 'global',
+          reason TEXT,
+          fencing_token INTEGER NOT NULL DEFAULT 1,
+          acquired_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (owner_id, resource_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_locks_holder ON resource_locks(owner_id, holder_agent_id);
+        CREATE INDEX IF NOT EXISTS idx_locks_expires ON resource_locks(owner_id, expires_at);
+        CREATE INDEX IF NOT EXISTS idx_locks_task ON resource_locks(owner_id, task_id);
       `);
 
       const columns = new Set(
@@ -569,6 +590,19 @@ export class AgentMemory {
         if (!tableColumns(table).has('owner_id')) {
           this.db.exec(`ALTER TABLE ${table} ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-user'`);
         }
+      }
+      const agentCols = tableColumns('agents');
+      for (const [name, ddl] of [
+        ['capabilities', "TEXT NOT NULL DEFAULT '[]'"],
+        ['presence', "TEXT NOT NULL DEFAULT 'idle'"],
+        ['current_task_id', 'TEXT'],
+        ['status_note', 'TEXT'],
+      ]) {
+        if (!agentCols.has(name)) this.db.exec(`ALTER TABLE agents ADD COLUMN ${name} ${ddl}`);
+      }
+      const taskCols = tableColumns('tasks');
+      if (!taskCols.has('required_capabilities')) {
+        this.db.exec("ALTER TABLE tasks ADD COLUMN required_capabilities TEXT NOT NULL DEFAULT '[]'");
       }
       this.db.exec(
         'CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category); ' +
@@ -657,6 +691,9 @@ export class AgentMemory {
       }
       if (priorVersion < 4) {
         this.db.exec('PRAGMA user_version = 4');
+      }
+      if (priorVersion < 5) {
+        this.db.exec('PRAGMA user_version = 5');
       }
     });
   }
@@ -1296,6 +1333,11 @@ export class AgentMemory {
       ownerId,
     );
     const totalMessages = count('SELECT COUNT(*) AS count FROM agent_messages WHERE owner_id = ?', ownerId);
+    const activeLocks = count(
+      'SELECT COUNT(*) AS count FROM resource_locks WHERE owner_id = ? AND expires_at > ?',
+      ownerId,
+      now,
+    );
     return {
       dbPath: this.dbPath,
       dbSizeBytes,
@@ -1308,7 +1350,7 @@ export class AgentMemory {
       visibilities,
       scopes,
       lastUpdatedAt: last?.lastUpdatedAt ?? null,
-      schemaVersion: 4,
+      schemaVersion: 5,
       ownerId,
       historyEntries,
       auditEntries,
@@ -1316,6 +1358,7 @@ export class AgentMemory {
       latestEventSeq,
       tasks: { total: totalTasks, active: openTasks },
       messages: { total: totalMessages },
+      locks: { active: activeLocks },
     };
   }
 
