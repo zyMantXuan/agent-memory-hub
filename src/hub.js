@@ -1038,21 +1038,144 @@ export class SharedMemoryHub {
     const visibility = this._normalizeVisibilityInput(input.visibility);
     const allowedAgents = visibility === 'restricted' ? this._validateAllowedAgents(input.allowedAgents) : [];
     const assigneeAgentId = this._validateActiveAgentId(input.assigneeAgentId, 'assigneeAgentId');
+    const reviewerAgentId = this._validateActiveAgentId(input.reviewerAgentId, 'reviewerAgentId');
     this._authorize('create', {
       ownerId: this.auth.ownerId,
       ownerAgentId: this.auth.agentId,
       visibility,
       allowedAgents,
     });
+    const payload = { ...input };
+    delete payload.agent;
+    delete payload.ownerId;
+    delete payload.ownerAgentId;
     return this.collab.createTask(
       {
-        ...input,
+        ...payload,
         assigneeAgentId,
+        reviewerAgentId,
         visibility,
         allowedAgents,
       },
       { actor: this.auth.agentId },
     );
+  }
+
+  enqueueTask(input = {}) {
+    const visibility = this._normalizeVisibilityInput(input.visibility);
+    const allowedAgents = visibility === 'restricted' ? this._validateAllowedAgents(input.allowedAgents) : [];
+    const assigneeAgentId = this._validateActiveAgentId(input.assigneeAgentId, 'assigneeAgentId');
+    const reviewerAgentId = this._validateActiveAgentId(input.reviewerAgentId, 'reviewerAgentId');
+    this._authorize('create', {
+      ownerId: this.auth.ownerId,
+      ownerAgentId: this.auth.agentId,
+      visibility,
+      allowedAgents,
+    });
+    const payload = { ...input };
+    delete payload.agent;
+    delete payload.ownerId;
+    delete payload.ownerAgentId;
+    return this.collab.enqueueTask(
+      {
+        ...payload,
+        assigneeAgentId,
+        reviewerAgentId,
+        visibility,
+        allowedAgents,
+      },
+      { actor: this.auth.agentId },
+    );
+  }
+
+  transitionTask(id, toStatus, options = {}) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    const patch = { ...(options.patch ?? {}) };
+    if (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== null && String(patch.assigneeAgentId).trim() !== '') {
+      patch.assigneeAgentId = this._validateActiveAgentId(patch.assigneeAgentId, 'assigneeAgentId');
+    }
+    if (patch.reviewerAgentId !== undefined && patch.reviewerAgentId !== null && String(patch.reviewerAgentId).trim() !== '') {
+      patch.reviewerAgentId = this._validateActiveAgentId(patch.reviewerAgentId, 'reviewerAgentId');
+    }
+    return this.collab.transitionTask(id, toStatus, {
+      ...options,
+      patch,
+      actor: this.auth.agentId,
+    });
+  }
+
+  retryTask(id, options = {}) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    return this.collab.retryTask(id, {
+      ...options,
+      actor: this.auth.agentId,
+    });
+  }
+
+  cancelTask(id, options = {}) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    return this.collab.cancelTask(id, {
+      ...options,
+      actor: this.auth.agentId,
+    });
+  }
+
+  submitTaskReview(id, reviewInput = {}, expectedVersion) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    if (raw.assignee_agent_id && raw.assignee_agent_id === this.auth.agentId) {
+      const error = new Error(`Self-review is forbidden: executor "${this.auth.agentId}" cannot review their own task`);
+      error.code = 'SELF_REVIEW_FORBIDDEN';
+      throw error;
+    }
+    const verdict = String(reviewInput.verdict ?? '').trim().toLowerCase();
+    if (!['approved', 'changes_requested', 'rejected'].includes(verdict)) {
+      throw badRequest('verdict must be one of: approved, changes_requested, rejected');
+    }
+    const summary = String(reviewInput.summary ?? '').trim();
+    if (!summary) throw badRequest('review summary is required');
+    const blockingIssues = Array.isArray(reviewInput.blockingIssues)
+      ? reviewInput.blockingIssues.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+    const comments = Array.isArray(reviewInput.comments)
+      ? reviewInput.comments.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+
+    const approved = verdict === 'approved' && blockingIssues.length === 0;
+    const nextStatus = approved ? 'succeeded' : (reviewInput.requeue ? 'queued' : 'failed');
+    const reviewRecord = {
+      verdict,
+      summary,
+      blockingIssues,
+      comments,
+      reviewerAgentId: this.auth.agentId,
+      reviewedAt: nowIso(),
+    };
+    return this.collab.transitionTask(id, nextStatus, {
+      expectedVersion,
+      actor: this.auth.agentId,
+      action: 'task.review',
+      reason: `review ${verdict}`,
+      lastError: approved ? null : `Review ${verdict}: ${blockingIssues.join('; ') || summary}`,
+      patch: {
+        reviewerAgentId: this.auth.agentId,
+        reviewResult: reviewRecord,
+      },
+    });
+  }
+
+  getTaskHistory(id) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('read', taskResourceForRow(raw, this.ownerId));
+    return this.collab.getTaskHistory(id);
+  }
+
+  getDispatcherState(dispatcherId = 'default') {
+    this._authorize('list');
+    return this.collab.getDispatcherState(dispatcherId);
   }
 
   getTask(id) {

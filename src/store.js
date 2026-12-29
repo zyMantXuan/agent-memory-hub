@@ -525,7 +525,23 @@ export class AgentMemory {
           version INTEGER NOT NULL DEFAULT 1,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
-          completed_at TEXT
+          completed_at TEXT,
+          goal TEXT NOT NULL DEFAULT '',
+          acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+          repo_path TEXT,
+          base_branch TEXT,
+          reviewer_agent_id TEXT,
+          source_event_seq INTEGER,
+          dedupe_key TEXT,
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          last_error TEXT,
+          worktree_path TEXT,
+          worktree_branch TEXT,
+          base_commit TEXT,
+          head_commit TEXT,
+          execution_result TEXT,
+          review_result TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks(owner_id, status, priority DESC, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(owner_id, assignee_agent_id, status);
@@ -561,6 +577,63 @@ export class AgentMemory {
         CREATE INDEX IF NOT EXISTS idx_locks_holder ON resource_locks(owner_id, holder_agent_id);
         CREATE INDEX IF NOT EXISTS idx_locks_expires ON resource_locks(owner_id, expires_at);
         CREATE INDEX IF NOT EXISTS idx_locks_task ON resource_locks(owner_id, task_id);
+        CREATE TABLE IF NOT EXISTS task_transitions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          task_id TEXT NOT NULL,
+          from_status TEXT,
+          to_status TEXT NOT NULL,
+          actor TEXT NOT NULL,
+          reason TEXT,
+          event_seq INTEGER,
+          version INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_transitions_task ON task_transitions(owner_id, task_id, id);
+        CREATE TABLE IF NOT EXISTS dispatcher_state (
+          dispatcher_id TEXT NOT NULL,
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          last_event_seq INTEGER NOT NULL DEFAULT 0,
+          holder_instance_id TEXT,
+          lease_expires_at TEXT,
+          status TEXT NOT NULL DEFAULT 'idle',
+          last_error TEXT,
+          processed_events INTEGER NOT NULL DEFAULT 0,
+          dispatched_tasks INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (owner_id, dispatcher_id)
+        );
+        CREATE TABLE IF NOT EXISTS dispatcher_processed_events (
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          dispatcher_id TEXT NOT NULL,
+          event_seq INTEGER NOT NULL,
+          task_id TEXT,
+          outcome TEXT NOT NULL,
+          processed_at TEXT NOT NULL,
+          PRIMARY KEY (owner_id, dispatcher_id, event_seq)
+        );
+        CREATE TABLE IF NOT EXISTS task_runs (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          task_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          adapter TEXT NOT NULL,
+          attempt INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'running',
+          worktree_path TEXT,
+          worktree_branch TEXT,
+          base_commit TEXT,
+          head_commit TEXT,
+          exit_code INTEGER,
+          stdout_excerpt TEXT,
+          stderr_excerpt TEXT,
+          structured_output TEXT,
+          error TEXT,
+          started_at TEXT NOT NULL,
+          finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(owner_id, task_id, started_at DESC);
       `);
 
       const columns = new Set(
@@ -601,9 +674,28 @@ export class AgentMemory {
         if (!agentCols.has(name)) this.db.exec(`ALTER TABLE agents ADD COLUMN ${name} ${ddl}`);
       }
       const taskCols = tableColumns('tasks');
-      if (!taskCols.has('required_capabilities')) {
-        this.db.exec("ALTER TABLE tasks ADD COLUMN required_capabilities TEXT NOT NULL DEFAULT '[]'");
+      for (const [name, ddl] of [
+        ['required_capabilities', "TEXT NOT NULL DEFAULT '[]'"],
+        ['goal', "TEXT NOT NULL DEFAULT ''"],
+        ['acceptance_criteria', "TEXT NOT NULL DEFAULT '[]'"],
+        ['repo_path', 'TEXT'],
+        ['base_branch', 'TEXT'],
+        ['reviewer_agent_id', 'TEXT'],
+        ['source_event_seq', 'INTEGER'],
+        ['dedupe_key', 'TEXT'],
+        ['attempt_count', 'INTEGER NOT NULL DEFAULT 0'],
+        ['max_attempts', 'INTEGER NOT NULL DEFAULT 3'],
+        ['last_error', 'TEXT'],
+        ['worktree_path', 'TEXT'],
+        ['worktree_branch', 'TEXT'],
+        ['base_commit', 'TEXT'],
+        ['head_commit', 'TEXT'],
+        ['execution_result', 'TEXT'],
+        ['review_result', 'TEXT'],
+      ]) {
+        if (!taskCols.has(name)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${ddl}`);
       }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedupe ON tasks(owner_id, dedupe_key);');
       this.db.exec(
         'CREATE INDEX IF NOT EXISTS idx_memories_category ON memories(category); ' +
           'CREATE INDEX IF NOT EXISTS idx_memories_visibility ON memories(visibility); ' +
@@ -694,6 +786,9 @@ export class AgentMemory {
       }
       if (priorVersion < 5) {
         this.db.exec('PRAGMA user_version = 5');
+      }
+      if (priorVersion < 6) {
+        this.db.exec('PRAGMA user_version = 6');
       }
     });
   }
@@ -1329,7 +1424,7 @@ export class AgentMemory {
     const latestEventSeq = Number(this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE owner_id = ?').get(ownerId).seq);
     const totalTasks = count('SELECT COUNT(*) AS count FROM tasks WHERE owner_id = ?', ownerId);
     const openTasks = count(
-      "SELECT COUNT(*) AS count FROM tasks WHERE owner_id = ? AND status IN ('open','claimed','in_progress','blocked','review')",
+      "SELECT COUNT(*) AS count FROM tasks WHERE owner_id = ? AND status IN ('open','queued','claimed','running','in_progress','blocked','review','reviewing')",
       ownerId,
     );
     const totalMessages = count('SELECT COUNT(*) AS count FROM agent_messages WHERE owner_id = ?', ownerId);
@@ -1350,7 +1445,7 @@ export class AgentMemory {
       visibilities,
       scopes,
       lastUpdatedAt: last?.lastUpdatedAt ?? null,
-      schemaVersion: 5,
+      schemaVersion: 6,
       ownerId,
       historyEntries,
       auditEntries,

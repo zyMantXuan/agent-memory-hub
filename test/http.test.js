@@ -37,7 +37,7 @@ test('Hub HTTP API authenticates, enforces scopes and serves the admin panel', a
     assert.equal(response.status, 200);
     const dashboard = await response.json();
     assert.equal(dashboard.codex.id, 'codex');
-    assert.equal(dashboard.stats.schemaVersion, 5);
+    assert.equal(dashboard.stats.schemaVersion, 6);
     assert.ok(dashboard.agents.some((agent) => agent.id === 'admin'));
     assert.match(await (await fetch(`${base}/admin`)).text(), /Agent Memory Hub/);
 

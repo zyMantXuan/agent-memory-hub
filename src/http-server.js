@@ -13,6 +13,7 @@ const READ_ACTIONS = new Set(['search', 'get', 'list', 'history', 'related', 'st
 const WRITE_ACTIONS = new Set([
   'create', 'update', 'append', 'archive', 'delete', 'restore',
   'task.create', 'task.claim', 'task.update', 'task.release', 'task.complete', 'task.submit_review',
+  'task.retry', 'task.cancel', 'task.review',
   'message.send', 'message.ack', 'lock.acquire', 'lock.release', 'agent.status',
 ]);
 
@@ -39,12 +40,16 @@ function sendError(res, error) {
   const status =
     code === 'AUTH_FAILED' ? 401 :
     code === 'FORBIDDEN' ? 403 :
+    code === 'SELF_REVIEW_FORBIDDEN' ? 403 :
     code === 'NOT_FOUND' ? 404 :
     code === 'VERSION_CONFLICT' ? 409 :
     code === 'TASK_ALREADY_CLAIMED' ? 409 :
     code === 'TASK_BLOCKED_BY_DEPS' ? 409 :
     code === 'TASK_NOT_CLAIMABLE' ? 409 :
     code === 'LOCK_HELD' ? 409 :
+    code === 'INVALID_STATE_TRANSITION' ? 409 :
+    code === 'MAX_ATTEMPTS_EXCEEDED' ? 409 :
+    code === 'DISPATCHER_LEASE_HELD' ? 409 :
     code === 'VERSION_REQUIRED' ? 400 :
     code === 'RATE_LIMITED' ? 429 :
     code === 'AUTH_REQUIRED' ? 401 :
@@ -431,6 +436,54 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
       if (pathname === '/api/tasks' && method === 'POST') {
         const body = await readJson(req);
         await withAuth(req, res, (hub) => ({ task: hub.createTask(body) }));
+        return;
+      }
+      if (pathname === '/api/tasks/enqueue' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.enqueueTask(body));
+        return;
+      }
+      if (pathname === '/api/dispatcher' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({
+          dispatcher: hub.getDispatcherState(query.get('dispatcherId') ?? 'default'),
+        }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/transition$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({
+          task: hub.transitionTask(decodeURIComponent(match[1]), body.toStatus, {
+            expectedVersion: body.expectedVersion,
+            reason: body.reason,
+            lastError: body.lastError,
+          }),
+        }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/retry$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ task: hub.retryTask(decodeURIComponent(match[1]), body) }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ task: hub.cancelTask(decodeURIComponent(match[1]), body) }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/review$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({
+          task: hub.submitTaskReview(decodeURIComponent(match[1]), body, body.expectedVersion),
+        }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/history$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) => hub.getTaskHistory(decodeURIComponent(match[1])));
         return;
       }
       match = /^\/api\/tasks\/([^/]+)\/claim$/.exec(pathname);

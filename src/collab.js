@@ -2,22 +2,82 @@ import crypto from 'node:crypto';
 import { MEMORY_VISIBILITIES } from './store.js';
 
 export const TASK_STATUSES = Object.freeze([
+  'queued',
   'open',
   'claimed',
+  'running',
   'in_progress',
   'blocked',
+  'reviewing',
   'review',
+  'succeeded',
   'done',
+  'failed',
   'cancelled',
 ]);
 
 export const ACTIVE_TASK_STATUSES = Object.freeze([
+  'queued',
   'open',
   'claimed',
+  'running',
   'in_progress',
   'blocked',
+  'reviewing',
   'review',
 ]);
+
+export const TERMINAL_TASK_STATUSES = Object.freeze([
+  'succeeded',
+  'done',
+  'cancelled',
+]);
+
+export const DISPATCH_TASK_EVENTS = Object.freeze([
+  'task.queued',
+  'task.retry_requested',
+]);
+
+export const TASK_TRANSITIONS = Object.freeze({
+  queued: Object.freeze(['claimed', 'cancelled', 'failed']),
+  open: Object.freeze(['queued', 'claimed', 'in_progress', 'running', 'blocked', 'cancelled']),
+  claimed: Object.freeze(['running', 'in_progress', 'queued', 'open', 'blocked', 'reviewing', 'review', 'succeeded', 'done', 'failed', 'cancelled']),
+  running: Object.freeze(['reviewing', 'review', 'succeeded', 'done', 'failed', 'blocked', 'queued', 'cancelled']),
+  in_progress: Object.freeze(['running', 'reviewing', 'review', 'succeeded', 'done', 'failed', 'blocked', 'open', 'queued', 'cancelled']),
+  blocked: Object.freeze(['queued', 'open', 'claimed', 'running', 'in_progress', 'failed', 'cancelled']),
+  reviewing: Object.freeze(['succeeded', 'done', 'failed', 'queued', 'cancelled']),
+  review: Object.freeze(['reviewing', 'succeeded', 'done', 'failed', 'open', 'queued', 'cancelled']),
+  failed: Object.freeze(['queued', 'open', 'cancelled']),
+  succeeded: Object.freeze([]),
+  done: Object.freeze([]),
+  cancelled: Object.freeze([]),
+});
+
+export function assertValidTaskTransition(fromStatus, toStatus) {
+  if (fromStatus === toStatus) return;
+  const allowed = TASK_TRANSITIONS[fromStatus] ?? [];
+  if (!allowed.includes(toStatus)) {
+    const error = new Error(`Invalid task state transition: "${fromStatus}" -> "${toStatus}"`);
+    error.code = 'INVALID_STATE_TRANSITION';
+    error.fromStatus = fromStatus;
+    error.toStatus = toStatus;
+    throw error;
+  }
+}
+
+export function sanitizeSensitiveText(value, maxLength = 4000) {
+  if (value === undefined || value === null) return null;
+  let text = String(value);
+  text = text
+    .replace(/amem_[A-Za-z0-9_-]{8,}/g, '[REDACTED_AGENT_TOKEN]')
+    .replace(/sk-[A-Za-z0-9_-]{12,}/g, '[REDACTED_API_KEY]')
+    .replace(/gh[opusr]_[A-Za-z0-9_]{12,}/g, '[REDACTED_GH_TOKEN]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]{12,}/gi, '$1[REDACTED_TOKEN]');
+  if (text.length > maxLength) {
+    text = `${text.slice(0, Math.max(0, maxLength - 15))}...[truncated]`;
+  }
+  return text;
+}
 
 export const MESSAGE_KINDS = Object.freeze([
   'handoff',
@@ -339,7 +399,7 @@ function rowToTask(row, extra = {}) {
   const now = nowIso();
   const leaseExpired = Boolean(
     row.lease_expires_at &&
-    (row.status === 'claimed' || row.status === 'in_progress') &&
+    (row.status === 'claimed' || row.status === 'in_progress' || row.status === 'running') &&
     row.lease_expires_at <= now,
   );
   return {
@@ -347,7 +407,23 @@ function rowToTask(row, extra = {}) {
     ownerId: row.owner_id,
     ownerAgentId: row.owner_agent_id,
     title: row.title,
+    goal: row.goal || row.description || row.title,
     description: row.description ?? '',
+    acceptanceCriteria: parseJsonArray(row.acceptance_criteria),
+    repoPath: row.repo_path ?? null,
+    baseBranch: row.base_branch ?? null,
+    reviewerAgentId: row.reviewer_agent_id ?? null,
+    sourceEventSeq: row.source_event_seq === null || row.source_event_seq === undefined ? null : Number(row.source_event_seq),
+    dedupeKey: row.dedupe_key ?? null,
+    attemptCount: Number(row.attempt_count ?? 0),
+    maxAttempts: Number(row.max_attempts ?? 3),
+    lastError: row.last_error ?? null,
+    worktreePath: row.worktree_path ?? null,
+    worktreeBranch: row.worktree_branch ?? null,
+    baseCommit: row.base_commit ?? null,
+    headCommit: row.head_commit ?? null,
+    executionResult: parseJsonObject(row.execution_result, null),
+    reviewResult: parseJsonObject(row.review_result, null),
     scope: row.scope,
     status: row.status,
     priority: Number(row.priority),
@@ -443,7 +519,7 @@ export class CollaborationStore {
       const dep = stmt.get(depId, this.ownerId);
       if (!dep) {
         unmet.push({ id: depId, status: 'missing' });
-      } else if (dep.status !== 'done') {
+      } else if (dep.status !== 'done' && dep.status !== 'succeeded') {
         unmet.push({ id: dep.id, title: dep.title, status: dep.status });
       }
     }
@@ -456,24 +532,92 @@ export class CollaborationStore {
     return rowToTask(row, { unmetDependencies });
   }
 
+  _recordTransition(taskId, fromStatus, toStatus, actor, version, reason = null, eventSeq = null) {
+    this.db
+      .prepare(
+        `INSERT INTO task_transitions
+         (owner_id, task_id, from_status, to_status, actor, reason, event_seq, version, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        this.ownerId,
+        taskId,
+        fromStatus ?? null,
+        toStatus,
+        actor,
+        reason ? sanitizeSensitiveText(reason, 500) : null,
+        eventSeq ?? null,
+        Number(version ?? 1),
+        nowIso(),
+      );
+  }
+
+  _lastEventSeq() {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE owner_id = ?')
+      .get(this.ownerId);
+    return Number(row?.seq ?? 0);
+  }
+
   createTask(input = {}, options = {}) {
     const ownerAgentId = options.actor;
     if (!ownerAgentId) throw badRequest('actor is required');
     const title = normalizeTitle(input.title);
     const description = normalizeText(input.description, 'description', DESCRIPTION_MAX, false);
+    const goal = normalizeText(input.goal ?? description ?? title, 'goal', DESCRIPTION_MAX, false) || title;
+    const acceptanceCriteria = input.acceptanceCriteria !== undefined && input.acceptanceCriteria !== null
+      ? normalizeStringList(input.acceptanceCriteria, 'acceptanceCriteria', 50, 500)
+      : [];
+    const repoPath = input.repoPath !== undefined && input.repoPath !== null && String(input.repoPath).trim() !== ''
+      ? String(input.repoPath).trim()
+      : null;
+    if (repoPath && repoPath.length > 500) throw badRequest('repoPath is too long (max 500)');
+    const baseBranch = input.baseBranch !== undefined && input.baseBranch !== null && String(input.baseBranch).trim() !== ''
+      ? String(input.baseBranch).trim()
+      : null;
+    if (baseBranch && !/^[A-Za-z0-9._/-]{1,120}$/.test(baseBranch)) {
+      throw badRequest(`Invalid baseBranch: ${baseBranch}`);
+    }
     const scope = normalizeScope(input.scope, 'global');
     const priority = normalizePriority(input.priority, 3);
     const assigneeAgentId = normalizeOptionalAgentId(input.assigneeAgentId, 'assigneeAgentId');
+    const reviewerAgentId = normalizeOptionalAgentId(input.reviewerAgentId, 'reviewerAgentId');
+    if (assigneeAgentId && reviewerAgentId && assigneeAgentId === reviewerAgentId) {
+      const error = new Error('reviewerAgentId cannot be the same as assigneeAgentId');
+      error.code = 'SELF_REVIEW_FORBIDDEN';
+      throw error;
+    }
     const visibility = normalizeVisibility(input.visibility);
     const allowedAgents = visibility === 'restricted' ? (input.allowedAgents ?? []) : [];
     const dependsOn = normalizeIdList(input.dependsOn, 'dependsOn', 50);
     const relatedMemoryIds = normalizeIdList(input.relatedMemoryIds, 'relatedMemoryIds', 100);
     const requiredCapabilities = normalizeCapabilities(input.requiredCapabilities, 'requiredCapabilities');
     const handoff = normalizeHandoff(input.handoff);
+    const initialStatus = normalizeTaskStatus(input.status ?? options.initialStatus ?? 'open', 'open');
+    if (initialStatus !== 'open' && initialStatus !== 'queued') {
+      throw badRequest('New task status must be "open" or "queued"');
+    }
+    const dedupeKey = input.dedupeKey !== undefined && input.dedupeKey !== null && String(input.dedupeKey).trim() !== ''
+      ? String(input.dedupeKey).trim().slice(0, 200)
+      : null;
+    const maxAttempts = input.maxAttempts !== undefined && input.maxAttempts !== null
+      ? Number(input.maxAttempts)
+      : 3;
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 20) {
+      throw badRequest('maxAttempts must be an integer from 1 to 20');
+    }
     const now = nowIso();
     const id = crypto.randomUUID();
 
     return this.store._tx(() => {
+      if (dedupeKey) {
+        const existing = this.db
+          .prepare("SELECT * FROM tasks WHERE owner_id = ? AND dedupe_key = ? AND status <> 'cancelled' LIMIT 1")
+          .get(this.ownerId, dedupeKey);
+        if (existing) {
+          return this._formatTaskWithDeps(existing);
+        }
+      }
       for (const depId of dependsOn) {
         const dep = this.db.prepare('SELECT id FROM tasks WHERE id = ? AND owner_id = ?').get(depId, this.ownerId);
         if (!dep) throw badRequest(`dependsOn references unknown task: ${depId}`);
@@ -481,18 +625,28 @@ export class CollaborationStore {
       this.db
         .prepare(
           `INSERT INTO tasks
-           (id, owner_id, owner_agent_id, title, description, scope, status, priority,
-            assignee_agent_id, visibility, allowed_agents, depends_on, related_memory_ids,
-            required_capabilities, handoff, version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+           (id, owner_id, owner_agent_id, title, goal, description, acceptance_criteria,
+            repo_path, base_branch, reviewer_agent_id, dedupe_key, max_attempts,
+            scope, status, priority, assignee_agent_id, visibility, allowed_agents,
+            depends_on, related_memory_ids, required_capabilities, handoff, version,
+            created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         )
         .run(
           id,
           this.ownerId,
           ownerAgentId,
           title,
+          goal,
           description,
+          JSON.stringify(acceptanceCriteria),
+          repoPath,
+          baseBranch,
+          reviewerAgentId,
+          dedupeKey,
+          maxAttempts,
           scope,
+          initialStatus,
           priority,
           assigneeAgentId,
           visibility,
@@ -504,18 +658,47 @@ export class CollaborationStore {
           now,
           now,
         );
-      const created = this.getTaskRaw(id);
-      this.store._event('task.created', id, 1, ownerAgentId, {
+      const eventType = initialStatus === 'queued' ? 'task.queued' : 'task.created';
+      this.store._event(eventType, id, 1, ownerAgentId, {
         title,
+        goal,
         scope,
         priority,
+        repoPath,
+        baseBranch,
         assigneeAgentId,
+        reviewerAgentId,
         visibility,
         requiredCapabilities,
       });
-      this.store._audit('task.create', id, { scope, priority, assigneeAgentId, visibility }, { actor: ownerAgentId });
-      return this._formatTaskWithDeps(created);
+      const eventSeq = this._lastEventSeq();
+      this.db.prepare('UPDATE tasks SET source_event_seq = ? WHERE id = ? AND owner_id = ?').run(eventSeq, id, this.ownerId);
+      this._recordTransition(id, null, initialStatus, ownerAgentId, 1, options.reason ?? 'created', eventSeq);
+      this.store._audit('task.create', id, {
+        status: initialStatus,
+        scope,
+        priority,
+        assigneeAgentId,
+        reviewerAgentId,
+        visibility,
+      }, { actor: ownerAgentId });
+      return this._formatTaskWithDeps(this.getTaskRaw(id));
     });
+  }
+
+  enqueueTask(input = {}, options = {}) {
+    const dedupeKey = input.dedupeKey !== undefined && input.dedupeKey !== null && String(input.dedupeKey).trim() !== ''
+      ? String(input.dedupeKey).trim().slice(0, 200)
+      : null;
+    const existedBefore = dedupeKey
+      ? Boolean(
+          this.db
+            .prepare("SELECT 1 FROM tasks WHERE owner_id = ? AND dedupe_key = ? AND status <> 'cancelled' LIMIT 1")
+            .get(this.ownerId, dedupeKey),
+        )
+      : false;
+    const task = this.createTask({ ...input, status: 'queued' }, { ...options, initialStatus: 'queued' });
+    return { task, deduped: existedBefore, eventSeq: task.sourceEventSeq };
   }
 
   getTask(id) {
@@ -545,7 +728,7 @@ export class CollaborationStore {
       conditions.push('t.status = ?');
       params.push(normalizeTaskStatus(options.status));
     } else if (!options.includeDone) {
-      conditions.push("t.status NOT IN ('done', 'cancelled')");
+      conditions.push("t.status NOT IN ('done', 'succeeded', 'cancelled')");
     }
     if (options.scope !== undefined && options.scope !== null && String(options.scope).trim() !== '') {
       conditions.push('t.scope = ?');
@@ -563,8 +746,8 @@ export class CollaborationStore {
     if (options.onlyClaimable && options.viewerAgentId) {
       const now = nowIso();
       conditions.push(
-        "((t.status = 'open' AND (t.assignee_agent_id IS NULL OR t.assignee_agent_id = ?)) " +
-        "OR (t.status IN ('claimed','in_progress') AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at <= ?))",
+        "((t.status IN ('open','queued') AND (t.assignee_agent_id IS NULL OR t.assignee_agent_id = ?)) " +
+        "OR (t.status IN ('claimed','in_progress','running') AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at <= ?))",
       );
       params.push(options.viewerAgentId, now);
     }
@@ -630,7 +813,7 @@ export class CollaborationStore {
       let takeover = false;
       let renewed = false;
 
-      if (existing.status === 'open') {
+      if (existing.status === 'open' || existing.status === 'queued') {
         if (existing.assignee_agent_id && !sameAssignee) {
           const error = new Error(`Task ${existing.id} is explicitly assigned to ${existing.assignee_agent_id}`);
           error.code = 'TASK_ALREADY_CLAIMED';
@@ -639,7 +822,7 @@ export class CollaborationStore {
           throw error;
         }
         nextStatus = 'claimed';
-      } else if (existing.status === 'claimed' || existing.status === 'in_progress') {
+      } else if (existing.status === 'claimed' || existing.status === 'in_progress' || existing.status === 'running') {
         if (sameAssignee) {
           nextStatus = existing.status;
           renewed = true;
@@ -655,8 +838,8 @@ export class CollaborationStore {
           error.current = rowToTask(existing);
           throw error;
         }
-      } else if (existing.status === 'review' && (!existing.assignee_agent_id || sameAssignee)) {
-        nextStatus = 'review';
+      } else if ((existing.status === 'review' || existing.status === 'reviewing') && (!existing.assignee_agent_id || sameAssignee)) {
+        nextStatus = existing.status;
         renewed = sameAssignee;
       } else {
         const error = new Error(`Task ${existing.id} cannot be claimed in status "${existing.status}"`);
@@ -686,6 +869,18 @@ export class CollaborationStore {
         renewed,
         previousAssignee,
       });
+      const eventSeq = this._lastEventSeq();
+      if (existing.status !== nextStatus || takeover) {
+        this._recordTransition(
+          existing.id,
+          existing.status,
+          nextStatus,
+          actor,
+          nextVersion,
+          takeover ? `lease takeover from ${previousAssignee ?? 'unknown'}` : 'claimed',
+          eventSeq,
+        );
+      }
       this.store._audit('task.claim', existing.id, {
         version: nextVersion,
         takeover,
@@ -701,9 +896,12 @@ export class CollaborationStore {
       throw badRequest('patch must be an object');
     }
     const allowed = new Set([
-      'title', 'description', 'scope', 'status', 'priority', 'assigneeAgentId',
+      'title', 'goal', 'description', 'acceptanceCriteria', 'repoPath', 'baseBranch',
+      'reviewerAgentId', 'scope', 'status', 'priority', 'assigneeAgentId',
       'dependsOn', 'relatedMemoryIds', 'requiredCapabilities', 'resultSummary',
       'resultMemoryIds', 'handoff', 'visibility', 'allowedAgents', 'leaseSeconds',
+      'attemptCount', 'maxAttempts', 'lastError', 'worktreePath', 'worktreeBranch',
+      'baseCommit', 'headCommit', 'executionResult', 'reviewResult',
     ]);
     for (const key of Object.keys(patch)) {
       if (!allowed.has(key)) throw badRequest(`Unsupported task field: ${key}`);
@@ -729,12 +927,37 @@ export class CollaborationStore {
       const description = patch.description !== undefined
         ? normalizeText(patch.description, 'description', DESCRIPTION_MAX, false)
         : existing.description;
+      const goal = patch.goal !== undefined
+        ? normalizeText(patch.goal, 'goal', DESCRIPTION_MAX, false)
+        : (existing.goal || description || title);
+      const acceptanceCriteria = patch.acceptanceCriteria !== undefined
+        ? normalizeStringList(patch.acceptanceCriteria, 'acceptanceCriteria', 50, 500)
+        : parseJsonArray(existing.acceptance_criteria);
+      const repoPath = patch.repoPath !== undefined
+        ? (patch.repoPath === null ? null : String(patch.repoPath).trim() || null)
+        : existing.repo_path;
+      const baseBranch = patch.baseBranch !== undefined
+        ? (patch.baseBranch === null ? null : String(patch.baseBranch).trim() || null)
+        : existing.base_branch;
+      if (baseBranch && !/^[A-Za-z0-9._/-]{1,120}$/.test(baseBranch)) {
+        throw badRequest(`Invalid baseBranch: ${baseBranch}`);
+      }
       const scope = patch.scope !== undefined ? normalizeScope(patch.scope) : existing.scope;
       const status = patch.status !== undefined ? normalizeTaskStatus(patch.status) : existing.status;
+      assertValidTaskTransition(existing.status, status);
+
       const priority = patch.priority !== undefined ? normalizePriority(patch.priority) : Number(existing.priority);
       const assigneeAgentId = patch.assigneeAgentId !== undefined
         ? normalizeOptionalAgentId(patch.assigneeAgentId, 'assigneeAgentId')
         : existing.assignee_agent_id;
+      const reviewerAgentId = patch.reviewerAgentId !== undefined
+        ? normalizeOptionalAgentId(patch.reviewerAgentId, 'reviewerAgentId')
+        : existing.reviewer_agent_id;
+      if (assigneeAgentId && reviewerAgentId && assigneeAgentId === reviewerAgentId) {
+        const error = new Error('reviewerAgentId cannot be the same as assigneeAgentId');
+        error.code = 'SELF_REVIEW_FORBIDDEN';
+        throw error;
+      }
       const dependsOn = patch.dependsOn !== undefined
         ? normalizeIdList(patch.dependsOn, 'dependsOn', 50)
         : parseJsonArray(existing.depends_on);
@@ -764,15 +987,34 @@ export class CollaborationStore {
       const allowedAgents = visibility === 'restricted'
         ? (patch.allowedAgents !== undefined ? patch.allowedAgents : parseJsonArray(existing.allowed_agents))
         : [];
+      const attemptCount = patch.attemptCount !== undefined
+        ? Number(patch.attemptCount)
+        : Number(existing.attempt_count ?? 0);
+      const maxAttempts = patch.maxAttempts !== undefined
+        ? Number(patch.maxAttempts)
+        : Number(existing.max_attempts ?? 3);
+      const lastError = patch.lastError !== undefined
+        ? (patch.lastError === null ? null : sanitizeSensitiveText(patch.lastError, 2000))
+        : existing.last_error;
+      const worktreePath = patch.worktreePath !== undefined ? (patch.worktreePath ?? null) : existing.worktree_path;
+      const worktreeBranch = patch.worktreeBranch !== undefined ? (patch.worktreeBranch ?? null) : existing.worktree_branch;
+      const baseCommit = patch.baseCommit !== undefined ? (patch.baseCommit ?? null) : existing.base_commit;
+      const headCommit = patch.headCommit !== undefined ? (patch.headCommit ?? null) : existing.head_commit;
+      const executionResult = patch.executionResult !== undefined
+        ? (patch.executionResult === null ? null : JSON.stringify(patch.executionResult))
+        : existing.execution_result;
+      const reviewResult = patch.reviewResult !== undefined
+        ? (patch.reviewResult === null ? null : JSON.stringify(patch.reviewResult))
+        : existing.review_result;
 
       const now = nowIso();
       let leaseExpiresAt = existing.lease_expires_at;
-      if (status === 'done' || status === 'cancelled' || status === 'open') {
+      if (['done', 'succeeded', 'cancelled', 'open', 'queued', 'failed'].includes(status)) {
         leaseExpiresAt = null;
       } else if (patch.leaseSeconds !== undefined) {
         leaseExpiresAt = new Date(Date.now() + normalizeLeaseSeconds(patch.leaseSeconds) * 1000).toISOString();
       }
-      const completedAt = status === 'done'
+      const completedAt = (status === 'done' || status === 'succeeded')
         ? (existing.completed_at ?? now)
         : (status === 'cancelled' ? existing.completed_at : null);
       const nextVersion = Number(existing.version) + 1;
@@ -780,16 +1022,26 @@ export class CollaborationStore {
       this.db
         .prepare(
           `UPDATE tasks
-           SET title = ?, description = ?, scope = ?, status = ?, priority = ?,
+           SET title = ?, goal = ?, description = ?, acceptance_criteria = ?,
+               repo_path = ?, base_branch = ?, reviewer_agent_id = ?,
+               scope = ?, status = ?, priority = ?,
                assignee_agent_id = ?, visibility = ?, allowed_agents = ?,
                depends_on = ?, related_memory_ids = ?, required_capabilities = ?,
                result_summary = ?, result_memory_ids = ?, handoff = ?,
-               lease_expires_at = ?, version = ?, updated_at = ?, completed_at = ?
+               lease_expires_at = ?, attempt_count = ?, max_attempts = ?, last_error = ?,
+               worktree_path = ?, worktree_branch = ?, base_commit = ?, head_commit = ?,
+               execution_result = ?, review_result = ?,
+               version = ?, updated_at = ?, completed_at = ?
            WHERE id = ? AND owner_id = ?`,
         )
         .run(
           title,
+          goal,
           description,
+          JSON.stringify(acceptanceCriteria),
+          repoPath,
+          baseBranch,
+          reviewerAgentId,
           scope,
           status,
           priority,
@@ -803,6 +1055,15 @@ export class CollaborationStore {
           JSON.stringify(resultMemoryIds),
           handoff ? JSON.stringify(handoff) : null,
           leaseExpiresAt,
+          attemptCount,
+          maxAttempts,
+          lastError,
+          worktreePath,
+          worktreeBranch,
+          baseCommit,
+          headCommit,
+          executionResult,
+          reviewResult,
           nextVersion,
           now,
           completedAt,
@@ -812,12 +1073,23 @@ export class CollaborationStore {
 
       const updated = this.getTaskRaw(existing.id);
       const action = options.action ?? 'task.update';
-      const eventType = status === 'done' ? 'task.completed' : action === 'task.release' ? 'task.released' : 'task.updated';
+      const eventType = options.eventType ?? (
+        status === 'done' || status === 'succeeded' ? 'task.completed' :
+        status === 'failed' ? 'task.failed' :
+        status === 'cancelled' ? 'task.cancelled' :
+        status === 'queued' && existing.status !== 'queued' ? 'task.queued' :
+        action === 'task.release' ? 'task.released' : 'task.updated'
+      );
       this.store._event(eventType, existing.id, nextVersion, actor, {
         status,
         assigneeAgentId,
         previousStatus: existing.status,
+        reason: options.reason ? sanitizeSensitiveText(options.reason, 300) : undefined,
       });
+      const eventSeq = this._lastEventSeq();
+      if (existing.status !== status) {
+        this._recordTransition(existing.id, existing.status, status, actor, nextVersion, options.reason ?? action, eventSeq);
+      }
       this.store._audit(action, existing.id, {
         version: nextVersion,
         status,
@@ -872,6 +1144,343 @@ export class CollaborationStore {
       this.releaseLocksForTask(id, actor);
     }
     return task;
+  }
+
+  transitionTask(id, toStatus, options = {}) {
+    const actor = options.actor;
+    const status = normalizeTaskStatus(toStatus);
+    const patch = {
+      status,
+      ...(options.patch ?? {}),
+    };
+    if (options.lastError !== undefined) patch.lastError = options.lastError;
+    if (options.incrementAttempt) {
+      const raw = this.getTaskRaw(id);
+      if (!raw) throw notFound(`Task not found: ${id}`);
+      patch.attemptCount = Number(raw.attempt_count ?? 0) + 1;
+    }
+    const task = this.updateTask(id, patch, {
+      expectedVersion: options.expectedVersion,
+      actor,
+      action: options.action ?? `task.transition.${status}`,
+      reason: options.reason,
+      eventType: options.eventType,
+    });
+    if (['succeeded', 'done', 'cancelled', 'failed', 'queued'].includes(status) && options.releaseLocks !== false) {
+      this.releaseLocksForTask(id, actor, Boolean(options.forceReleaseLocks));
+    }
+    return task;
+  }
+
+  retryTask(id, options = {}) {
+    const actor = options.actor;
+    const raw = this.getTaskRaw(id);
+    if (!raw) throw notFound(`Task not found: ${id}`);
+    const attempts = Number(raw.attempt_count ?? 0);
+    const maxAttempts = Number(raw.max_attempts ?? 3);
+    if (!options.resetAttempts && attempts >= maxAttempts) {
+      const error = new Error(`Task ${id} reached maxAttempts (${attempts}/${maxAttempts})`);
+      error.code = 'MAX_ATTEMPTS_EXCEEDED';
+      error.taskId = id;
+      error.attemptCount = attempts;
+      error.maxAttempts = maxAttempts;
+      throw error;
+    }
+    const patch = {
+      status: 'queued',
+      assigneeAgentId: options.clearAssignee === false ? raw.assignee_agent_id : null,
+      lastError: null,
+      ...(options.resetAttempts ? { attemptCount: 0 } : {}),
+    };
+    const task = this.updateTask(id, patch, {
+      expectedVersion: options.expectedVersion ?? Number(raw.version),
+      actor,
+      action: 'task.retry',
+      reason: options.reason ?? 'retry requested',
+      eventType: 'task.retry_requested',
+    });
+    this.releaseLocksForTask(id, actor, Boolean(options.forceReleaseLocks));
+    return task;
+  }
+
+  cancelTask(id, options = {}) {
+    const actor = options.actor;
+    const task = this.updateTask(
+      id,
+      { status: 'cancelled' },
+      {
+        expectedVersion: options.expectedVersion,
+        actor,
+        action: 'task.cancel',
+        reason: options.reason ?? 'cancelled',
+        eventType: 'task.cancelled',
+      },
+    );
+    this.releaseLocksForTask(id, actor, Boolean(options.forceReleaseLocks));
+    return task;
+  }
+
+  getTaskHistory(id) {
+    const taskId = String(id ?? '').trim();
+    const transitions = this.db
+      .prepare('SELECT * FROM task_transitions WHERE owner_id = ? AND task_id = ? ORDER BY id ASC')
+      .all(this.ownerId, taskId)
+      .map((row) => ({
+        id: Number(row.id),
+        taskId: row.task_id,
+        fromStatus: row.from_status ?? null,
+        toStatus: row.to_status,
+        actor: row.actor,
+        reason: row.reason ?? null,
+        eventSeq: row.event_seq === null || row.event_seq === undefined ? null : Number(row.event_seq),
+        version: Number(row.version),
+        createdAt: row.created_at,
+      }));
+    const runs = this.listTaskRuns(taskId);
+    return { taskId, transitions, runs };
+  }
+
+  recordTaskRun(input = {}) {
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO task_runs
+         (id, owner_id, task_id, role, agent_id, adapter, attempt, status,
+          worktree_path, worktree_branch, base_commit, head_commit, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        this.ownerId,
+        input.taskId,
+        input.role ?? 'executor',
+        input.agentId,
+        input.adapter ?? 'custom',
+        Number(input.attempt ?? 1),
+        input.worktreePath ?? null,
+        input.worktreeBranch ?? null,
+        input.baseCommit ?? null,
+        input.headCommit ?? null,
+        now,
+      );
+    return this.getTaskRun(id);
+  }
+
+  finishTaskRun(runId, patch = {}) {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE task_runs
+         SET status = ?, head_commit = COALESCE(?, head_commit), exit_code = ?,
+             stdout_excerpt = ?, stderr_excerpt = ?, structured_output = ?,
+             error = ?, finished_at = ?
+         WHERE id = ? AND owner_id = ?`,
+      )
+      .run(
+        patch.status ?? 'succeeded',
+        patch.headCommit ?? null,
+        patch.exitCode === undefined ? null : Number(patch.exitCode),
+        sanitizeSensitiveText(patch.stdoutExcerpt, 4000),
+        sanitizeSensitiveText(patch.stderrExcerpt, 4000),
+        patch.structuredOutput ? sanitizeSensitiveText(JSON.stringify(patch.structuredOutput), 20_000) : null,
+        sanitizeSensitiveText(patch.error, 2000),
+        now,
+        runId,
+        this.ownerId,
+      );
+    return this.getTaskRun(runId);
+  }
+
+  getTaskRun(runId) {
+    const row = this.db.prepare('SELECT * FROM task_runs WHERE id = ? AND owner_id = ?').get(runId, this.ownerId);
+    if (!row) return null;
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      role: row.role,
+      agentId: row.agent_id,
+      adapter: row.adapter,
+      attempt: Number(row.attempt),
+      status: row.status,
+      worktreePath: row.worktree_path ?? null,
+      worktreeBranch: row.worktree_branch ?? null,
+      baseCommit: row.base_commit ?? null,
+      headCommit: row.head_commit ?? null,
+      exitCode: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
+      stdoutExcerpt: row.stdout_excerpt ?? null,
+      stderrExcerpt: row.stderr_excerpt ?? null,
+      structuredOutput: parseJsonObject(row.structured_output, null),
+      error: row.error ?? null,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at ?? null,
+    };
+  }
+
+  listTaskRuns(taskId) {
+    return this.db
+      .prepare('SELECT * FROM task_runs WHERE owner_id = ? AND task_id = ? ORDER BY started_at DESC')
+      .all(this.ownerId, String(taskId ?? '').trim())
+      .map((row) => this.getTaskRun(row.id));
+  }
+
+  // --- Persistent Dispatcher State, Leader Lease & Idempotent Event Tracking ---
+
+  acquireDispatcherLease(dispatcherId, instanceId, leaseSeconds = 30) {
+    const id = String(dispatcherId ?? 'default').trim();
+    const holder = String(instanceId ?? '').trim();
+    if (!id || !holder) throw badRequest('dispatcherId and instanceId are required');
+    const ttl = normalizeLeaseSeconds(leaseSeconds, 30);
+
+    return this.store._tx(() => {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + ttl * 1000).toISOString();
+      const existing = this.db
+        .prepare('SELECT * FROM dispatcher_state WHERE owner_id = ? AND dispatcher_id = ?')
+        .get(this.ownerId, id);
+
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO dispatcher_state
+             (dispatcher_id, owner_id, last_event_seq, holder_instance_id, lease_expires_at, status, updated_at)
+             VALUES (?, ?, 0, ?, ?, 'running', ?)`,
+          )
+          .run(id, this.ownerId, holder, expiresAt, now);
+        return { acquired: true, takeover: false, state: this.getDispatcherState(id) };
+      }
+
+      const activeOther = existing.holder_instance_id &&
+        existing.holder_instance_id !== holder &&
+        existing.lease_expires_at &&
+        existing.lease_expires_at > now;
+      if (activeOther) {
+        return { acquired: false, heldBy: existing.holder_instance_id, state: this.getDispatcherState(id) };
+      }
+
+      const takeover = Boolean(existing.holder_instance_id && existing.holder_instance_id !== holder);
+      this.db
+        .prepare(
+          `UPDATE dispatcher_state
+           SET holder_instance_id = ?, lease_expires_at = ?, status = 'running', updated_at = ?
+           WHERE owner_id = ? AND dispatcher_id = ?`,
+        )
+        .run(holder, expiresAt, now, this.ownerId, id);
+      return { acquired: true, takeover, state: this.getDispatcherState(id) };
+    });
+  }
+
+  releaseDispatcherLease(dispatcherId, instanceId) {
+    const id = String(dispatcherId ?? 'default').trim();
+    const holder = String(instanceId ?? '').trim();
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE dispatcher_state
+         SET holder_instance_id = NULL, lease_expires_at = NULL, status = 'idle', updated_at = ?
+         WHERE owner_id = ? AND dispatcher_id = ? AND holder_instance_id = ?`,
+      )
+      .run(now, this.ownerId, id, holder);
+    return this.getDispatcherState(id);
+  }
+
+  getDispatcherState(dispatcherId = 'default') {
+    const id = String(dispatcherId ?? 'default').trim();
+    const row = this.db
+      .prepare('SELECT * FROM dispatcher_state WHERE owner_id = ? AND dispatcher_id = ?')
+      .get(this.ownerId, id);
+    if (!row) {
+      return {
+        dispatcherId: id,
+        ownerId: this.ownerId,
+        lastEventSeq: 0,
+        holderInstanceId: null,
+        leaseExpiresAt: null,
+        leaseActive: false,
+        status: 'uninitialized',
+        lastError: null,
+        processedEvents: 0,
+        dispatchedTasks: 0,
+        updatedAt: null,
+      };
+    }
+    const now = nowIso();
+    return {
+      dispatcherId: row.dispatcher_id,
+      ownerId: row.owner_id,
+      lastEventSeq: Number(row.last_event_seq ?? 0),
+      holderInstanceId: row.holder_instance_id ?? null,
+      leaseExpiresAt: row.lease_expires_at ?? null,
+      leaseActive: Boolean(row.holder_instance_id && row.lease_expires_at && row.lease_expires_at > now),
+      status: row.status,
+      lastError: row.last_error ?? null,
+      processedEvents: Number(row.processed_events ?? 0),
+      dispatchedTasks: Number(row.dispatched_tasks ?? 0),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  isEventProcessed(dispatcherId, eventSeq) {
+    const row = this.db
+      .prepare(
+        `SELECT outcome FROM dispatcher_processed_events
+         WHERE owner_id = ? AND dispatcher_id = ? AND event_seq = ?`,
+      )
+      .get(this.ownerId, String(dispatcherId), Number(eventSeq));
+    return row ? row.outcome : null;
+  }
+
+  recordDispatcherEvent({ dispatcherId, eventSeq, taskId = null, outcome = 'processed', dispatched = false, error = null }) {
+    const id = String(dispatcherId ?? 'default').trim();
+    const seq = Number(eventSeq);
+    const now = nowIso();
+    return this.store._tx(() => {
+      const inserted = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO dispatcher_processed_events
+           (owner_id, dispatcher_id, event_seq, task_id, outcome, processed_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(this.ownerId, id, seq, taskId, outcome, now);
+      const wasNew = Number(inserted.changes ?? 0) > 0;
+      this.db
+        .prepare(
+          `UPDATE dispatcher_state
+           SET last_event_seq = CASE WHEN last_event_seq < ? THEN ? ELSE last_event_seq END,
+               processed_events = processed_events + ?,
+               dispatched_tasks = dispatched_tasks + ?,
+               last_error = COALESCE(?, last_error),
+               updated_at = ?
+           WHERE owner_id = ? AND dispatcher_id = ?`,
+        )
+        .run(
+          seq,
+          seq,
+          wasNew ? 1 : 0,
+          wasNew && dispatched ? 1 : 0,
+          error ? sanitizeSensitiveText(error, 1000) : null,
+          now,
+          this.ownerId,
+          id,
+        );
+      return { recorded: wasNew, lastEventSeq: this.getDispatcherState(id).lastEventSeq };
+    });
+  }
+
+  listStaleActiveTasks(limit = 50) {
+    const now = nowIso();
+    return this.db
+      .prepare(
+        `SELECT * FROM tasks
+         WHERE owner_id = ?
+           AND status IN ('claimed', 'running', 'in_progress')
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at <= ?
+         ORDER BY updated_at ASC LIMIT ?`,
+      )
+      .all(this.ownerId, now, limit)
+      .map((row) => this._formatTaskWithDeps(row));
   }
 
   // --- Soft Resource Locks with Monotonic Fencing Tokens ---

@@ -40,6 +40,17 @@ function errorResult(error) {
       resourceKey: error.resourceKey,
       current: error.current,
     });
+  } else if (error?.code === 'INVALID_STATE_TRANSITION') {
+    Object.assign(payload.error, {
+      fromStatus: error.fromStatus,
+      toStatus: error.toStatus,
+    });
+  } else if (error?.code === 'MAX_ATTEMPTS_EXCEEDED') {
+    Object.assign(payload.error, {
+      taskId: error.taskId,
+      attemptCount: error.attemptCount,
+      maxAttempts: error.maxAttempts,
+    });
   }
   return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }] };
 }
@@ -367,7 +378,15 @@ export function registerHubTools(server, hub) {
     'Create a collaborative task on the shared task board. Supports dependencies (dependsOn), priority (1-5), optional initial assignee, visibility (global/private/restricted), related memories, and structured handoff metadata.',
     z.object({
       title: z.string().min(1).max(200),
+      goal: z.string().max(20_000).optional(),
       description: z.string().max(20_000).optional(),
+      acceptanceCriteria: z.array(z.string().max(500)).max(50).optional(),
+      repoPath: z.string().max(500).optional(),
+      baseBranch: z.string().max(120).optional(),
+      reviewerAgentId: z.string().max(80).optional(),
+      dedupeKey: z.string().max(200).optional(),
+      maxAttempts: z.number().int().min(1).max(20).optional(),
+      status: z.enum(['open', 'queued']).optional(),
       scope: z.string().max(120).optional().describe('"global" or "project:<name>".'),
       priority: z.number().int().min(1).max(5).optional(),
       assigneeAgentId: z.string().max(80).optional().describe('Optional target agent id; omit to leave open for any agent to claim.'),
@@ -619,5 +638,117 @@ export function registerHubTools(server, hub) {
       const agents = hub.listAgentsDirectory(args);
       return textResult({ count: agents.length, agents });
     },
+  );
+
+  // --- Phase 3: dispatchable task queue, state transitions, review & dispatcher status (schema v6) ---
+
+  register(
+    'enqueue_task',
+    'Enqueue a dispatchable coding task',
+    'Create a queued task emitting an explicit task.queued dispatch event. Supports idempotent dedupeKey, goal, acceptanceCriteria, repoPath, baseBranch, reviewerAgentId and maxAttempts.',
+    z.object({
+      title: z.string().min(1).max(200),
+      goal: z.string().max(20_000).optional(),
+      description: z.string().max(20_000).optional(),
+      acceptanceCriteria: z.array(z.string().max(500)).max(50).optional(),
+      repoPath: z.string().max(500).optional(),
+      baseBranch: z.string().max(120).optional(),
+      assigneeAgentId: z.string().max(80).optional(),
+      reviewerAgentId: z.string().max(80).optional(),
+      dedupeKey: z.string().max(200).optional(),
+      maxAttempts: z.number().int().min(1).max(20).optional(),
+      scope: z.string().max(120).optional(),
+      priority: z.number().int().min(1).max(5).optional(),
+      dependsOn: z.array(idSchema).max(50).optional(),
+      relatedMemoryIds: z.array(idSchema).max(100).optional(),
+      requiredCapabilities: z.array(z.string().max(40)).max(20).optional(),
+      visibility: visibilitySchema.optional(),
+      allowedAgents: z.array(z.string().max(80)).max(100).optional(),
+    }),
+    writeAnnotations('Enqueue a dispatchable task'),
+    (args) => textResult(hub.enqueueTask(args)),
+  );
+
+  register(
+    'transition_task',
+    'Transition a task through the explicit state machine',
+    'Transition a task to a valid next status (queued/claimed/running/reviewing/succeeded/failed/cancelled etc.) with optimistic locking and immutable audit transition history.',
+    z.object({
+      id: idSchema,
+      toStatus: taskStatusSchema,
+      expectedVersion: z.number().int().min(1),
+      reason: z.string().max(500).optional(),
+      lastError: z.string().max(2000).nullable().optional(),
+    }),
+    writeAnnotations('Transition a task state'),
+    (args) => textResult({
+      task: hub.transitionTask(args.id, args.toStatus, {
+        expectedVersion: args.expectedVersion,
+        reason: args.reason,
+        lastError: args.lastError,
+      }),
+    }),
+  );
+
+  register(
+    'retry_task',
+    'Retry a failed or blocked task',
+    'Re-queue a failed/blocked task for dispatch, enforcing maxAttempts unless resetAttempts=true. Emits an explicit task.retry_requested event.',
+    z.object({
+      id: idSchema,
+      expectedVersion: z.number().int().min(1),
+      reason: z.string().max(500).optional(),
+      resetAttempts: z.boolean().optional(),
+    }),
+    writeAnnotations('Retry a task'),
+    (args) => textResult({ task: hub.retryTask(args.id, args) }),
+  );
+
+  register(
+    'cancel_task',
+    'Cancel a task',
+    'Cancel a task (terminal state) and release any resource locks held for it. Requires expectedVersion.',
+    z.object({
+      id: idSchema,
+      expectedVersion: z.number().int().min(1),
+      reason: z.string().max(500).optional(),
+    }),
+    writeAnnotations('Cancel a task'),
+    (args) => textResult({ task: hub.cancelTask(args.id, args) }),
+  );
+
+  register(
+    'submit_task_review',
+    'Submit an independent review verdict for a task',
+    'Submit a structured review conclusion (approved / changes_requested / rejected) with blockingIssues. The executor agent cannot review their own task (SELF_REVIEW_FORBIDDEN).',
+    z.object({
+      id: idSchema,
+      expectedVersion: z.number().int().min(1),
+      verdict: z.enum(['approved', 'changes_requested', 'rejected']),
+      summary: z.string().min(1).max(4000),
+      blockingIssues: z.array(z.string().max(1000)).max(50).optional(),
+      comments: z.array(z.string().max(1000)).max(50).optional(),
+      requeue: z.boolean().optional(),
+    }),
+    writeAnnotations('Submit independent task review'),
+    (args) => textResult({ task: hub.submitTaskReview(args.id, args, args.expectedVersion) }),
+  );
+
+  register(
+    'get_task_history',
+    'Read immutable task state transitions and run logs',
+    'Fetch the audited state transition history and execution/review run records for a visible task.',
+    z.object({ id: idSchema }),
+    readAnnotations('Read task history'),
+    (args) => textResult(hub.getTaskHistory(args.id)),
+  );
+
+  register(
+    'get_dispatcher_status',
+    'Read persistent task dispatcher cursor and lease status',
+    'Inspect the persisted event cursor (lastEventSeq), active leader lease holder, processed event counts and last error for a dispatcher.',
+    z.object({ dispatcherId: z.string().max(80).optional() }),
+    readAnnotations('Read dispatcher status'),
+    (args) => textResult({ dispatcher: hub.getDispatcherState(args.dispatcherId ?? 'default') }),
   );
 }
