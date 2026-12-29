@@ -1,8 +1,8 @@
 {
   "name": "agent-memory",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
-  "description": "Local-first Multi-Agent Shared Memory & Collaboration Hub: versioned SQLite memories, atomic task board with leases, fencing-token resource locks, agent capability routing, async handoff inbox, authenticated MCP and admin panel.",
+  "description": "Local-first Multi-Agent Shared Memory & Collaboration Hub: versioned SQLite memories, audited task dispatcher with git worktree isolation, headless CLI & independent reviewer adapters, fencing-token locks, authenticated MCP and admin panel.",
   "type": "module",
   "bin": {
     "agent-memory": "./bin/agent-memory.js"
@@ -15,6 +15,7 @@
     "mcp": "node ./bin/agent-memory.js serve-mcp",
     "hub": "node ./bin/memory-hub.js",
     "hub:init": "node ./bin/hub-bootstrap.js",
+    "dispatcher": "node ./bin/dispatcher.js",
     "embeddings:index": "node ./bin/embeddings-index.js",
     "embeddings:server": "python ./scripts/local-embed-server.py"
   },

@@ -89,5 +89,14 @@
 ## 6. 入口
 
 - 管理面板：`http://127.0.0.1:3847/admin`（`npm run hub` 启动；管理员 token 在 `~/.agent-memory/admin-token.txt`，不得写入记忆/聊天）。
-- 架构：`docs/ARCHITECTURE.md`
-- 备份：`.backups/hub-v2-20261226-170200`（v1→v2 前）、`.backups/hub-v3-20261226-185531`（v2→v3 前）、`.backups/hub-v3-acceptance-20261226-192005`（当前验收备份）。
+- 架构：`docs/ARCHITECTURE.md` · 运维：`docs/OPERATIONS.md`
+- 备份：`.backups/hub-v2-20261226-170200`、`.backups/hub-v3-20261226-185531`、`.backups/hub-v3-acceptance-20261226-192005`、`.backups/hub-v3-pre-v4-20261229`、`.backups/hub-v4-pre-v5-20261229`、`.backups/hub-v5-pre-v6-20261229`。
+
+## 7. Phase 3 演进验收补充（2026-12-29，v0.6.0 / schema v6）
+
+- **目标仓库核验**：`<REPO_DIR>/agent-memory`，base branch `main`，主工作区干净。
+- **备份与迁移**：v5 → v6 迁移前已做在线一致性备份 `.backups/hub-v5-pre-v6-20261229/memory.db`（`integrity_check=ok`，schema 5，47 条记忆）；在临时副本验证无损升级至 schema 6（47 条记忆、37 条向量完好）后已平滑升级生产库。
+- **自动化回归**：`node --test` **35/35 全部通过**（覆盖：非任务事件过滤、游标持久化重启恢复、重复事件与 `dedupeKey` 去重、并发 dispatcher Leader Lease 防护、租约过期崩溃恢复与重试上限、严格状态机与终态不可逆、RBAC 越权与禁止自审、真实临时 Git 仓库 worktree 隔离与主工作区零污染、超时/取消/输出上限/防命令注入/token 脱敏、独立只读 reviewer 拦截与重试通过、清理 worktree 保留分支）。
+- **明确未完成 / 限制**：
+  - 首版无头 CLI Adapter 仅对接 Claude Code（本机已探测原生二进制 `claude.exe 2.1.357` 存在），未自动消耗真实模型 API 额度对生产仓库跑端到端自动改代码；端到端执行与评审闭环由真实 Git 仓库 + 模拟无头 CLI 子进程验证。
+  - Phase 3 刻意**不自动 push、merge 或删除用户分支**，相关外部/不可逆操作留给人工执行。

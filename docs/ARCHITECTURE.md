@@ -164,20 +164,23 @@ canSetAllowedAgents(principal, resource, allowedAgents)
 6. 为所有仍使用旧工具的本地 Agent 分配独立 token 并切换 MCP 配置；旧通道只保留只读/共享兼容并最终停用。
 7. 完成真实 Codex 读写验收、管理面板实测、文档与记忆回写；诚实标注 ChatGPT Web、语义检索等未实现项。
 
-## 9. 当前实现状态（2026-12-29 v0.5 / schema v5 更新）
+## 9. 当前实现状态（2026-12-29 v0.6 / schema v6 更新）
 
 已按本决策实现并在测试库及生产库验证：
 
-- **schema v5（2026-12-29 无损升级）**：在 schema v4（`tasks`、`agent_messages`）基础上新增 `resource_locks` 表，为 `agents` 增加 `capabilities`、`presence`、`current_task_id`、`status_note` 列，为 `tasks` 增加 `required_capabilities` 列；通过备份副本验证 v4 → v5 零数据损失升级（`.backups/hub-v4-pre-v5-20261229/memory.db`）。
-- **多 Agent 协作闭环（Phase 1 + Phase 2，`src/collab.js`）**：
-  - 共享任务板（`tasks`）：支持 DAG 依赖（`depends_on`）、`required_capabilities` 能力匹配、优先级、标准结构化 `handoff` 协议校验、乐观锁（`expectedVersion`）、`BEGIN IMMEDIATE` 原子抢单（`claim_task`）与超时租约自动接管（防 Agent 崩溃死锁）。
-  - 软资源锁（`resource_locks`）：防文件/模块并发踩踏，支持跨平台路径规范化、单调递增 `fencing_token`（超时接管时自增）、非持有人拒绝释放（`admin` 可强解并记审计）、以及 `complete_task` / `release_task` 自动释放关联任务锁。
-  - Agent 能力名录与状态：支持 `set_agent_status`（`presence` / `capabilities` / `currentTaskId` / `statusNote`）与 `list_agents_directory`（公开协作名录，不暴露权限与 token 统计）。
-  - 异步信箱（`agent_messages`）：支持点对点私信（严格仅收发双方可见，admin 不绕过）与全体广播（按 `read_by[agentId]` 各自独立已读状态）；`complete_task` 指定 `handoffToAgent` 时自动渲染标准 Handoff 摘要派发交接/评审消息。
-  - MCP 共 30 个认证工具（15 记忆 + 15 协作），HTTP API 配套 `/api/tasks*`、`/api/inbox`、`/api/messages*`、`/api/locks*`、`/api/directory`、`/api/agent/status`；`/admin` 面板新增协作任务看板、活跃资源锁、Agent 能力/状态与广播消息视图。
-  - `src/recall.js` 自动召回 Hook 升级：首轮自动按调用 Agent 身份注入相关记忆、未读交接消息、待办任务及他人持有的活跃资源锁提醒（严格隔离）。
+- **schema v6（2026-12-29 无损升级）**：在 schema v5 基础上新增 `task_transitions`（不可变状态转换审计表）、`dispatcher_state`（持久化事件游标与 Leader Lease）、`dispatcher_processed_events`（事件级幂等去重表）、`task_runs`（执行/审查运行记录表），并为 `tasks` 增加 `goal`、`acceptance_criteria`、`repo_path`、`base_branch`、`reviewer_agent_id`、`source_event_seq`、`dedupe_key`、`attempt_count`、`max_attempts`、`last_error`、`worktree_path`、`worktree_branch`、`base_commit`、`head_commit`、`execution_result`、`review_result` 列。已在备份副本（`.backups/hub-v5-pre-v6-20261229/memory.db`）验证 v5 → v6 无损迁移后再升级生产库。
+- **Phase 3A（任务队列与持久化游标派单器，`src/dispatcher.js`）**：
+  - 严格区分普通 Hub 事件与派单事件：仅消费 `task.queued` / `task.retry_requested`，跳过 `memory.*` / `message.*` / `lock.*` 等非任务事件并正常推进游标。
+  - 持久化 `last_event_seq` + `dispatcher_processed_events` 去重 + `dedupeKey` 任务去重 + Leader Lease 并发派单防护 + 崩溃租约超时自动回收与重试上限保护。
+  - 显式状态机（`queued → claimed → running → reviewing → succeeded | failed | cancelled`，并兼容 Phase 1/2 状态），终态不可逆；每次状态变更写入 `task_transitions`；错误信息和子进程日志自动脱敏 `amem_` / `sk-` / `gho_` / `Bearer`。
+  - 强制服务端鉴权（不信任自报 `agent`）、私有任务隔离及 `SELF_REVIEW_FORBIDDEN` 禁止自审。
+- **Phase 3B（Git Worktree 隔离 + 无头 CLI & 独立 Reviewer Adapter，`src/worktree.js` / `src/adapters.js` / `bin/dispatcher.js`）**：
+  - `GitWorktreeManager`：校验真实 Git 根目录与 `baseBranch`，在独立 sibling worktree 与 `agent-task/<id>` 分支执行，**绝不修改主工作区、绝不自动 push/merge 或删除分支**；重试可复用已有 worktree，清理目录时保留分支给人工审核。
+  - `runSubprocess` 强制 `shell: false`、超时终止、AbortSignal 取消、输出字节上限和环境变量 token 剥离。
+  - 首版无头 CLI Adapter 对接 Claude Code（`createClaudeExecutorAdapter` / `createClaudeReviewerAdapter`，通过 `stdin` 传 prompt，`--disallowedTools Edit Write Bash NotebookEdit` 约束只读审查）。
+- **多 Agent 协作底座（Phase 1 + Phase 2，`src/collab.js`）**：共享任务板、单调递增 `fencing_token` 软资源锁、Agent 能力名录与状态、异步信箱与自动召回 Hook。
 - `src/policy.js` 的 `MemoryPolicy`：能力权限 + 可见性策略统一检查；`readFilter(principal, alias)` 同时保护 `memories` 与 `tasks`。**admin 能力不自动绕过 private/restricted 可见性与点对点私信。**
-- 回归测试与 CI：`node --test` **28/28 通过**，并新增 `.github/workflows/ci.yml`（Ubuntu + Windows Node 24 矩阵测试 + 密钥/DB 静态安全检查）。
+- 回归测试与 CI：MCP 共 **37 个认证工具**（15 记忆 + 22 协作/派单）；`node --test` **35/35 通过**，`.github/workflows/ci.yml` 覆盖 Ubuntu + Windows Node 24 矩阵测试 + 密钥/DB 静态安全检查。
 - MCP stdio 已强制要求 Agent token；无 token 启动会拒绝。Codex、Claude Code、Antigravity、DeepSeek Harness 与 admin 都已有独立 agent_id、scoped permissions 和 token；各自配置已更新；自动召回按调用 Agent 的身份进行可见性过滤并改用 Hub 工具措辞。
 - 管理 HTTP API 和 `/admin` 面板已切到新 schema/visibility；面板明确显示当前只配置本地 Codex，不宣称 ChatGPT Web 已连接。
 - `src/embeddings.js` 已提供 `EmbeddingProvider`/`EmbeddingRegistry`/`OpenAIEmbeddingProvider`/`LocalEmbeddingProvider` 适配层与向量/Hybrid 工具；`src/store.js` 与 `src/hub.js` 已接入 `embedding_models`/`memory_embeddings` 持久化、原子模型切换、按 `content_hash` 增量/强制 reindex 和不可用自动降级回 FTS5。生产环境默认保持 `fts5_bm25_lexical`（未启用真实语义检索）。
@@ -189,6 +192,7 @@ canSetAllowedAgents(principal, resource, allowedAgents)
 - **旧进程的过渡限制**：升级后已验证新启动的 DSH（agent deepseek-harness）和真实 Codex Codex 模式加载了强制 token 的新 server 并连接到 Hub；仍运行的旧 Claude/Antigravity MCP 子进程需重启对应 App/会话才会加载新 token/工具。旧进程在重启前可能不执行新可见性策略；当前生产库 37 条记忆中尚无 private/restricted 数据。DSH 当前会自动接入新工具，无需手动重启。
 - **本地 Embedding 服务已完成部署与实测（2026-12-26 晚）**：放弃 2.0 GB 的 Windows Ollama 安装包，改为复用本机 Python 3.12（已装 `onnxruntime`）+ `fastembed 0.10.0` + `BAAI/bge-small-zh-v1.5`（512 维，约 90 MB，缓存于 `D:\fastembed-cache`）。本地服务 `scripts/local-embed-server.py` 仅监听 `127.0.0.1:11435`，已完成生产库备份（`.backups/hub-v3-pre-embed-20261226`）并为 37 条活跃记忆生成向量（`fastembed::BAAI/bge-small-zh-v1.5::1::512`）；已实测 `lexical` / `semantic` / `hybrid` 三种检索均正常返回（`fallback: false`）。默认检索仍保持 `fts5_bm25_lexical`；未配置 `AGENT_MEMORY_EMBEDDING_PROVIDER=fastembed` 或本地服务未启动时自动安全降级回 FTS5。
 - **Antigravity 实时验证已完成（2026-12-26 19:37）**：新会话已加载 v3 认证 MCP，`get_agent_info` 返回 `id: "antigravity"`、`ownerId: "local-user"`、`permissions: ["read","search","create","update","archive"]`，`health_check` 返回 `schemaVersion: 3`、`total: 37`。
+- **Phase 3 明确限制**：首版无头 CLI Adapter 仅对接 Claude Code（本机已探测到 `claude.exe 2.1.357`），Codex CLI 未安装且不在首版范围；端到端测试采用真实临时 Git 仓库 + 真实 worktree + 模拟无头 CLI 子进程完整验证闭环，未消耗真实付费模型额度自动修改生产仓库。Phase 3 刻意**不自动 push、merge 或删除用户分支**，合并与推送保留为人工步骤。
 - ChatGPT Web 远程 MCP/OAuth/HTTPS、完整多用户/租户业务逻辑不在本期范围。
 - 唯一新增的真实 Codex 验收记忆 `60d08d13-3b82-4350-be48-e64d91d03c08` 为 global；尚无 private/restricted 生产数据。私有/受限隔离由自动化测试验证。
 - 真实 Codex 的 `delete_memory` 尝试被 Codex 客户端的工具审批提示拦截并拒绝，因此没有执行到服务端；服务端 `FORBIDDEN` 删除拒绝由自动化测试验证。交付报告见 [ACCEPTANCE_REPORT.md](ACCEPTANCE_REPORT.md)。

@@ -13,7 +13,7 @@ export const MEMORY_INSTRUCTIONS = [
 export const HUB_MCP_INSTRUCTIONS = [
   'Shared agent memory and multi-agent collaboration are available through the authenticated Shared Memory Hub.',
   'Memory tools: search_memory, get_memory, list_memories, get_recent_memories, get_related_memories, create_memory, update_memory, append_memory, archive_memory, delete_memory, restore_memory, get_memory_history, get_memory_stats, get_agent_info, health_check.',
-  'Collaboration tools: create_task, list_tasks, get_task, claim_task, update_task, release_task, complete_task, send_message, get_inbox, ack_message, acquire_lock, release_lock, list_locks, set_agent_status, list_agents_directory.',
+  'Collaboration tools: create_task, enqueue_task, list_tasks, get_task, claim_task, update_task, transition_task, retry_task, release_task, complete_task, cancel_task, submit_task_review, get_task_history, get_dispatcher_status, send_message, get_inbox, ack_message, acquire_lock, release_lock, list_locks, set_agent_status, list_agents_directory.',
   '',
   'Use it automatically, without waiting to be asked:',
   '- At the start of a non-trivial task, call search_memory with one or two short task queries, and check get_inbox(unreadOnly=true) / list_tasks(onlyMine=true) if collaborating with other agents. Default retrieval is FTS5/BM25 lexical search; semantic/hybrid is used only when configured and active.',

@@ -1,6 +1,6 @@
 # Shared Memory Hub v3 运维、API、安全与维护手册
 
-> 适用版本：`agent-memory` v0.5.0 / SQLite schema v5（2026-12-29）  
+> 适用版本：`agent-memory` v0.6.0 / SQLite schema v6（2026-12-29）  
 > 部署目标：**本地单用户（`local-user`）、多 Agent 身份隔离**。ChatGPT Web 远程 MCP / OAuth / HTTPS 不在本期范围。  
 > **安全铁律**：严禁把任何 Token、API Key、密码、私钥或验证码写入回复、记忆、文档、日志或代码仓库。
 
@@ -70,6 +70,13 @@ npm test
 | `list_locks` | `read` | 查看活跃资源锁列表 |
 | `set_agent_status` | 已认证 | 更新当前 Agent 自己的 `presence`、`capabilities`、`currentTaskId`、`statusNote` |
 | `list_agents_directory` | `read` | 查看同 owner 活跃 Agent 协作名录（按 `capability`/`presence` 过滤，不暴露 token 信息） |
+| `enqueue_task` | `create` | 入队可派单代码任务（发 `task.queued` 事件；支持 `dedupeKey`、`goal`、`acceptanceCriteria`、`repoPath`、`baseBranch`、`reviewerAgentId`、`maxAttempts`） |
+| `transition_task` | `update` | 按状态机显式流转任务状态（必传 `expectedVersion`；终态不可逆；记 `task_transitions`） |
+| `retry_task` | `update` | 重试失败/阻塞任务（检查 `maxAttempts`；发 `task.retry_requested` 事件） |
+| `cancel_task` | `update` | 取消任务（终态）并自动释放关联资源锁 |
+| `submit_task_review` | `update` | 提交独立结构化审查结论（禁止自审 `SELF_REVIEW_FORBIDDEN`） |
+| `get_task_history` | `read` | 读取任务状态迁移历史与执行/审查运行日志（受可见性保护） |
+| `get_dispatcher_status` | `read` | 读取派单器持久化事件游标、Leader Lease 与统计 |
 
 ### 2.2 本地管理 HTTP API
 
@@ -112,6 +119,13 @@ npm test
 | `POST` | `/api/locks/release` | `update` | 释放资源锁 |
 | `GET` | `/api/directory` | `read` | 同 owner 活跃 Agent 协作名录 |
 | `PATCH` | `/api/agent/status` | 已认证 | 更新当前 Agent 自身状态与能力标签 |
+| `POST` | `/api/tasks/enqueue` | `create` | 入队可派单任务（`task.queued` 事件 + 幂等 `dedupeKey`） |
+| `POST` | `/api/tasks/:id/transition` | `update` | 状态机流转（冲突/非法转换返回 `409`） |
+| `POST` | `/api/tasks/:id/retry` | `update` | 重试任务（超重试次数返回 `409 MAX_ATTEMPTS_EXCEEDED`） |
+| `POST` | `/api/tasks/:id/cancel` | `update` | 取消任务 |
+| `POST` | `/api/tasks/:id/review` | `update` | 提交独立审查结论（自审返回 `403 SELF_REVIEW_FORBIDDEN`） |
+| `GET` | `/api/tasks/:id/history` | `read` | 读取任务转换审计与运行记录 |
+| `GET` | `/api/dispatcher` | `read` | 查看派单器持久化游标与租约状态 |
 
 HTTP 错误码：`401`（未认证/token 无效或已撤销）、`403`（权限不足或不可见）、`404`（未找到）、`409`（`VERSION_CONFLICT`，返回当前记录）、`429`（限流）、`400`（参数错误/缺 `expectedVersion`）。
 
@@ -222,6 +236,27 @@ import('node:sqlite').then(({ DatabaseSync }) => {
 
 ---
 
+## 6.5 Phase 3 任务派单器与 Worktree 隔离运行
+
+```powershell
+# 单次轮询验证（显式指定目标仓库、base branch、独立审查者；不自动 push/merge/删分支）
+$env:AGENT_MEMORY_TOKEN = "<EXECUTOR_AGENT_TOKEN>"
+node bin/dispatcher.js `
+  --repo <REPO_DIR>/agent-memory `
+  --base-branch main `
+  --adapter claude `
+  --reviewer-agent codex `
+  --timeout-ms 300000 `
+  --concurrency 1 `
+  --once
+```
+
+- `AGENT_MEMORY_TOKEN` 必填且不会传入子进程环境或写入日志。
+- 未配置 `--repo` 时不会擅自对任何目录建 worktree；任务若引用白名单外仓库直接标记 `failed`。
+- 合并、推送与删除 `agent-task/*` 分支保留为人工操作。
+
+---
+
 ## 7. 排障与客户端状态检查
 
 | 现象 | 可能原因与处理 |
@@ -244,13 +279,17 @@ agent-memory/
     agent-memory.js                     CLI / MCP stdio 入口
     hub-bootstrap.js                    幂等初始化 admin/codex 身份与 token（不打印明文）
     memory-hub.js                       启动本地 HTTP 管理服务与 /admin 面板
+    dispatcher.js                       Phase 3 轻量任务派单器守护/单次运行入口
     memory-recall-hook.js               Claude/Codex/DSH 共用自动召回脚本
     memory-recall-hook-antigravity.js   Antigravity PreInvocation hook
     memory-recall-hook-claude.js        Claude Code/Desktop wrapper（hub + claude-code）
     memory-recall-hook-codex.js         Codex wrapper（hub + codex）
   src/
-    store.js                            SQLite schema v5、FTS5、版本/历史/审计/事件、embedding 表读写
-    collab.js                           多 Agent 协作存储（tasks、fencing 资源锁、标准 handoff、agent_messages 信箱）
+    store.js                            SQLite schema v6、FTS5、版本/历史/审计/事件、embedding 表读写
+    collab.js                           多 Agent 协作存储（tasks 状态机、fencing 资源锁、dispatcher 状态、task_runs、信箱）
+    dispatcher.js                       事件驱动任务派单器（持久化游标、去重、Leader Lease、崩溃恢复）
+    worktree.js                         Git worktree 隔离管理（独立分支、只读 diff、绝不 push/merge/删分支）
+    adapters.js                         安全子进程封装、Claude Code 无头执行与独立只读 Reviewer adapter
     policy.js                           MemoryPolicy 统一权限与可见性过滤接口
     hub.js                              SharedMemoryHub 统一服务层（认证、策略、检索、embedding 管理）
     hub-tools.js                        新 MCP 工具面（15 个 Hub 工具）
@@ -264,6 +303,8 @@ agent-memory/
     cli.js                              CLI 实现
     paths.js                            默认数据库路径解析
   test/
+    worktree-adapters.test.js           Phase 3B 测试（真实 git worktree、超时/取消/输出上限/防注入、独立只读评审）
+    dispatcher.test.js                  Phase 3A 测试（游标持久化、去重、并发派单互斥、崩溃恢复、状态机与权限）
     phase2.test.js                      Phase 2 测试（fencing 资源锁、能力名录/匹配、标准 handoff、HTTP/MCP/Hook）
     collab.test.js                      Phase 1 测试（任务依赖、原子抢单、租约接管、私信隔离、MCP/HTTP/Hook）
     embeddings.test.js                  Embedding/模型切换/reindex/Hybrid 降级/隔离/并发冲突/备份恢复
