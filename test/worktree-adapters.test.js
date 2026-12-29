@@ -297,6 +297,114 @@ console.log(JSON.stringify({ type: 'result', result: JSON.stringify(verdict) }))
   });
 });
 
+test('Phase 3B failure paths: CLI non-zero exit, timeout and in-flight cancellation preserve main workspace and audit runs', async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = path.join(dir, 'repo');
+    const worktreesRoot = path.join(dir, 'worktrees');
+    const dbPath = path.join(dir, 'memory.db');
+    const baseCommit = initTempGitRepo(repoDir);
+
+    const seed = new SharedMemoryHub({ dbPath, agent: 'admin' });
+    let execHub;
+    try {
+      seed.createAgent({ id: 'claude-code', name: 'Claude', permissions: ['read', 'search', 'create', 'update'] });
+      execHub = new SharedMemoryHub({ dbPath, token: seed.createToken('claude-code').token });
+      const worktreeManager = new GitWorktreeManager({ worktreesRoot });
+
+      // 1) Non-zero exit code -> task fails, run logs exitCode=2 & redacted stderr, worktree preserved for debugging/retry
+      const failExec = createClaudeExecutorAdapter({
+        command: process.execPath,
+        args: ['-e', 'console.error("fatal: bearer sk-secret123456789012345"); process.exit(2);'],
+        timeoutMs: 10_000,
+        worktreeManager,
+      });
+      const dispFail = new TaskDispatcher({
+        hub: execHub,
+        dispatcherId: 'fail-path',
+        defaultRepoPath: repoDir,
+        defaultBaseBranch: 'main',
+        allowedRepos: [repoDir],
+        worktreeManager,
+        executor: failExec,
+      });
+      const tFail = execHub.enqueueTask({ title: 'CLI exit 2 task', repoPath: repoDir, baseBranch: 'main' }).task;
+      await dispFail.pollOnce();
+      const afterFail = execHub.getTask(tFail.id);
+      assert.equal(afterFail.status, 'failed');
+      assert.ok(afterFail.worktreePath && fs.existsSync(afterFail.worktreePath));
+      const failHist = execHub.getTaskHistory(tFail.id);
+      assert.equal(failHist.runs[0].exitCode, 2);
+      assert.equal(failHist.runs[0].status, 'failed');
+      assert.ok(!String(failHist.runs[0].stderrExcerpt).includes('sk-secret123456789012345'));
+      dispFail.stop();
+
+      // 2) Timeout -> task fails, run status is timed_out
+      const slowExec = createClaudeExecutorAdapter({
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => console.log("too slow"), 5000)'],
+        timeoutMs: 180,
+        worktreeManager,
+      });
+      const dispTimeout = new TaskDispatcher({
+        hub: execHub,
+        dispatcherId: 'timeout-path',
+        defaultRepoPath: repoDir,
+        defaultBaseBranch: 'main',
+        allowedRepos: [repoDir],
+        worktreeManager,
+        executor: slowExec,
+      });
+      const tTimeout = execHub.enqueueTask({ title: 'CLI timeout task', repoPath: repoDir, baseBranch: 'main' }).task;
+      await dispTimeout.pollOnce();
+      const afterTimeout = execHub.getTask(tTimeout.id);
+      assert.equal(afterTimeout.status, 'failed');
+      assert.match(afterTimeout.lastError, /timed out/i);
+      const timeoutHist = execHub.getTaskHistory(tTimeout.id);
+      assert.equal(timeoutHist.runs[0].status, 'timed_out');
+      dispTimeout.stop();
+
+      // 3) Cancellation mid-execution via cancelTask + cancelInFlight -> terminal cancelled preserved
+      const cancelExec = createClaudeExecutorAdapter({
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => console.log("should be aborted"), 5000)'],
+        timeoutMs: 10_000,
+        worktreeManager,
+      });
+      const dispCancel = new TaskDispatcher({
+        hub: execHub,
+        dispatcherId: 'cancel-path',
+        defaultRepoPath: repoDir,
+        defaultBaseBranch: 'main',
+        allowedRepos: [repoDir],
+        worktreeManager,
+        executor: cancelExec,
+      });
+      const tCancel = execHub.enqueueTask({ title: 'CLI cancel task', repoPath: repoDir, baseBranch: 'main' }).task;
+      const pollPromise = dispCancel.pollOnce();
+      // Wait briefly until task enters running, then cancel both task state and subprocess
+      for (let i = 0; i < 40; i += 1) {
+        const cur = execHub.getTask(tCancel.id);
+        if (cur.status === 'running') {
+          execHub.cancelTask(tCancel.id, { expectedVersion: cur.version, reason: 'User cancelled test' });
+          dispCancel.cancelInFlight(tCancel.id);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await pollPromise;
+      assert.equal(execHub.getTask(tCancel.id).status, 'cancelled');
+      dispCancel.stop();
+
+      // Main workspace untouched throughout all failure/timeout/cancel paths
+      assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim(), baseCommit);
+      assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim(), '');
+    } finally {
+      execHub?.close();
+      seed.close();
+    }
+  });
+});
+
 test('bin/dispatcher.js refuses unauthenticated startup without AGENT_MEMORY_TOKEN', () => {
   const env = { ...process.env };
   delete env.AGENT_MEMORY_TOKEN;

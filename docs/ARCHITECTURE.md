@@ -177,10 +177,10 @@ canSetAllowedAgents(principal, resource, allowedAgents)
 - **Phase 3B（Git Worktree 隔离 + 无头 CLI & 独立 Reviewer Adapter，`src/worktree.js` / `src/adapters.js` / `bin/dispatcher.js`）**：
   - `GitWorktreeManager`：校验真实 Git 根目录与 `baseBranch`，在独立 sibling worktree 与 `agent-task/<id>` 分支执行，**绝不修改主工作区、绝不自动 push/merge 或删除分支**；重试可复用已有 worktree，清理目录时保留分支给人工审核。
   - `runSubprocess` 强制 `shell: false`、超时终止、AbortSignal 取消、输出字节上限和环境变量 token 剥离。
-  - 首版无头 CLI Adapter 对接 Claude Code（`createClaudeExecutorAdapter` / `createClaudeReviewerAdapter`，通过 `stdin` 传 prompt，`--disallowedTools Edit Write Bash NotebookEdit` 约束只读审查）。
+  - 首版无头 CLI Adapter 对接 Claude Code（`createClaudeExecutorAdapter` / `createClaudeReviewerAdapter`，通过 `stdin` 传 prompt，`--strict-mcp-config --disable-slash-commands --no-session-persistence` 隔离运行；Reviewer 附加 `--tools ""` + `--disallowedTools "Edit,Write,Bash,NotebookEdit"` 约束物理只读审查）。
 - **多 Agent 协作底座（Phase 1 + Phase 2，`src/collab.js`）**：共享任务板、单调递增 `fencing_token` 软资源锁、Agent 能力名录与状态、异步信箱与自动召回 Hook。
 - `src/policy.js` 的 `MemoryPolicy`：能力权限 + 可见性策略统一检查；`readFilter(principal, alias)` 同时保护 `memories` 与 `tasks`。**admin 能力不自动绕过 private/restricted 可见性与点对点私信。**
-- 回归测试与 CI：MCP 共 **37 个认证工具**（15 记忆 + 22 协作/派单）；`node --test` **35/35 通过**，`.github/workflows/ci.yml` 覆盖 Ubuntu + Windows Node 24 矩阵测试 + 密钥/DB 静态安全检查。
+- 回归测试与真实 CLI 验收：MCP 共 **37 个认证工具**（15 记忆 + 22 协作/派单）；模拟与单元/集成测试 `node --test` **36/36 通过**（覆盖成功、CLI 失败、超时、取消、review 阻塞重试、自审拦截，CI 覆盖 Ubuntu + Windows Node 24）；2026-12-29 已在独立 `%TEMP%` 临时 Git 仓库与临时 DB 完成**真实 `claude.exe 2.1.357` 隔离闭环验收**（2 次真实调用：Executor `claude-code` + 独立只读 Reviewer `codex`，完整走通 `queued → claimed → running → reviewing → succeeded`，主工作区零修改、任务分支保留、临时目录已安全清理）。
 - MCP stdio 已强制要求 Agent token；无 token 启动会拒绝。Codex、Claude Code、Antigravity、DeepSeek Harness 与 admin 都已有独立 agent_id、scoped permissions 和 token；各自配置已更新；自动召回按调用 Agent 的身份进行可见性过滤并改用 Hub 工具措辞。
 - 管理 HTTP API 和 `/admin` 面板已切到新 schema/visibility；面板明确显示当前只配置本地 Codex，不宣称 ChatGPT Web 已连接。
 - `src/embeddings.js` 已提供 `EmbeddingProvider`/`EmbeddingRegistry`/`OpenAIEmbeddingProvider`/`LocalEmbeddingProvider` 适配层与向量/Hybrid 工具；`src/store.js` 与 `src/hub.js` 已接入 `embedding_models`/`memory_embeddings` 持久化、原子模型切换、按 `content_hash` 增量/强制 reindex 和不可用自动降级回 FTS5。生产环境默认保持 `fts5_bm25_lexical`（未启用真实语义检索）。
@@ -192,7 +192,7 @@ canSetAllowedAgents(principal, resource, allowedAgents)
 - **旧进程的过渡限制**：升级后已验证新启动的 DSH（agent deepseek-harness）和真实 Codex Codex 模式加载了强制 token 的新 server 并连接到 Hub；仍运行的旧 Claude/Antigravity MCP 子进程需重启对应 App/会话才会加载新 token/工具。旧进程在重启前可能不执行新可见性策略；当前生产库 37 条记忆中尚无 private/restricted 数据。DSH 当前会自动接入新工具，无需手动重启。
 - **本地 Embedding 服务已完成部署与实测（2026-12-26 晚）**：放弃 2.0 GB 的 Windows Ollama 安装包，改为复用本机 Python 3.12（已装 `onnxruntime`）+ `fastembed 0.10.0` + `BAAI/bge-small-zh-v1.5`（512 维，约 90 MB，缓存于 `D:\fastembed-cache`）。本地服务 `scripts/local-embed-server.py` 仅监听 `127.0.0.1:11435`，已完成生产库备份（`.backups/hub-v3-pre-embed-20261226`）并为 37 条活跃记忆生成向量（`fastembed::BAAI/bge-small-zh-v1.5::1::512`）；已实测 `lexical` / `semantic` / `hybrid` 三种检索均正常返回（`fallback: false`）。默认检索仍保持 `fts5_bm25_lexical`；未配置 `AGENT_MEMORY_EMBEDDING_PROVIDER=fastembed` 或本地服务未启动时自动安全降级回 FTS5。
 - **Antigravity 实时验证已完成（2026-12-26 19:37）**：新会话已加载 v3 认证 MCP，`get_agent_info` 返回 `id: "antigravity"`、`ownerId: "local-user"`、`permissions: ["read","search","create","update","archive"]`，`health_check` 返回 `schemaVersion: 3`、`total: 37`。
-- **Phase 3 明确限制**：首版无头 CLI Adapter 仅对接 Claude Code（本机已探测到 `claude.exe 2.1.357`），Codex CLI 未安装且不在首版范围；端到端测试采用真实临时 Git 仓库 + 真实 worktree + 模拟无头 CLI 子进程完整验证闭环，未消耗真实付费模型额度自动修改生产仓库。Phase 3 刻意**不自动 push、merge 或删除用户分支**，合并与推送保留为人工步骤。
+- **Phase 3 明确限制**：首版无头 CLI Adapter 仅对接 Claude Code（本机 `claude.exe 2.1.357`，经 `~/.claude/settings.json` 走 DeepSeek 兼容端点），Codex CLI 未安装且不在首版范围；CLI 非零退出、超时、取消与 review 阻塞重试路径由模拟无头 CLI 自动化测试（36/36）验证，真实 `claude.exe` 仅在隔离临时仓库验证了 1 轮低风险成功闭环（未对生产仓库启动 agent）。Phase 3 刻意**不自动 push、merge 或删除用户分支**，合并与推送保留为人工步骤。
 - ChatGPT Web 远程 MCP/OAuth/HTTPS、完整多用户/租户业务逻辑不在本期范围。
 - 唯一新增的真实 Codex 验收记忆 `60d08d13-3b82-4350-be48-e64d91d03c08` 为 global；尚无 private/restricted 生产数据。私有/受限隔离由自动化测试验证。
 - 真实 Codex 的 `delete_memory` 尝试被 Codex 客户端的工具审批提示拦截并拒绝，因此没有执行到服务端；服务端 `FORBIDDEN` 删除拒绝由自动化测试验证。交付报告见 [ACCEPTANCE_REPORT.md](ACCEPTANCE_REPORT.md)。

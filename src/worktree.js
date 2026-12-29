@@ -18,7 +18,7 @@ function assertSafeBranchName(branch) {
 function sanitizeTaskSlug(taskId) {
   const raw = String(taskId ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
   if (!raw) throw new Error('taskId is required for worktree creation');
-  return raw.slice(0, 24);
+  return raw.slice(0, 24).replace(/-+$/, '');
 }
 
 async function runGit(args, cwd) {

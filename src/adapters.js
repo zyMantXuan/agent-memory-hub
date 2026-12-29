@@ -20,15 +20,17 @@ export function runSubprocess({
   cwd,
   stdinText = '',
   env = null,
+  envOverlay = null,
+  allowHubToken = false,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   signal = null,
 }) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const safeEnv = { ...(env ?? process.env) };
-    // Never leak the dispatcher's Hub token into arbitrary agent subprocesses unless caller passed it explicitly via `env`.
-    if (!env) {
+    const safeEnv = { ...(env ?? process.env), ...(envOverlay ?? {}) };
+    // Never leak the dispatcher's Hub token into arbitrary agent subprocesses unless explicitly opted in.
+    if (!allowHubToken) {
       delete safeEnv.AGENT_MEMORY_TOKEN;
     }
 
@@ -283,33 +285,63 @@ export function buildReviewPrompt(task, diff, executionResult) {
   ].join('\n');
 }
 
+export const DEFAULT_CLAUDE_EXECUTOR_ALLOWED_TOOLS =
+  'Read,Edit,Write,Glob,Grep,Bash(git status*),Bash(git diff*),Bash(git add*),Bash(git commit*),Bash(node --test*)';
+
+export const DEFAULT_CLAUDE_EXECUTOR_DISALLOWED_TOOLS =
+  'Bash(git push*),Bash(git merge*),Bash(git rebase*),Bash(git branch -D*),Bash(git branch -d*),Bash(git reset --hard*)';
+
+export const DEFAULT_CLAUDE_REVIEWER_DISALLOWED_TOOLS =
+  'Edit,Write,Bash,NotebookEdit';
+
 /**
  * Headless Claude Code executor adapter. Invokes native `claude.exe` (or custom
  * command/args in tests) with `shell: false`, passes prompt on stdin, enforces
- * timeout & output limits, and returns normalized structured execution output.
+ * timeout & output limits, isolates MCP/slash-commands and returns normalized
+ * structured execution output.
  */
 export function createClaudeExecutorAdapter(options = {}) {
   const binary = options.binaryPath ?? detectClaudeBinary();
   const timeoutMs = Number(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxOutputBytes = Number(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
   const permissionMode = options.permissionMode ?? 'acceptEdits';
+  const allowedTools = options.allowedTools ?? DEFAULT_CLAUDE_EXECUTOR_ALLOWED_TOOLS;
+  const disallowedTools = options.disallowedTools ?? DEFAULT_CLAUDE_EXECUTOR_DISALLOWED_TOOLS;
+  const maxBudgetUsd = options.maxBudgetUsd !== undefined && options.maxBudgetUsd !== null
+    ? Number(options.maxBudgetUsd)
+    : null;
+  const isolateMcp = options.isolateMcp !== false;
   const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
+  const envOverlay = options.envOverlay ?? null;
   const worktreeManager = options.worktreeManager ?? null;
+
+  const buildArgs = ({ task, worktree }) => {
+    if (options.args) {
+      return typeof options.args === 'function' ? options.args({ task, worktree }) : options.args;
+    }
+    const args = [
+      '-p',
+      '--output-format', 'json',
+      '--no-session-persistence',
+      '--disable-slash-commands',
+      '--permission-mode', permissionMode,
+      '--allowedTools', allowedTools,
+      '--disallowedTools', disallowedTools,
+    ];
+    if (isolateMcp) args.push('--strict-mcp-config');
+    if (maxBudgetUsd && Number.isFinite(maxBudgetUsd) && maxBudgetUsd > 0) {
+      args.push('--max-budget-usd', String(maxBudgetUsd));
+    }
+    args.push(...extraArgs);
+    return args;
+  };
 
   const adapter = async ({ task, worktree, signal }) => {
     const command = options.command ?? binary;
     if (!command) {
       throw new Error('Claude Code CLI binary not found. Set --claude-bin or AGENT_MEMORY_CLAUDE_BIN.');
     }
-    const args = options.args
-      ? (typeof options.args === 'function' ? options.args({ task, worktree }) : options.args)
-      : [
-          '-p',
-          '--output-format', 'json',
-          '--no-session-persistence',
-          '--permission-mode', permissionMode,
-          ...extraArgs,
-        ];
+    const args = buildArgs({ task, worktree });
     const prompt = buildExecutionPrompt(task, worktree);
     const cwd = worktree?.worktreePath ?? task.repoPath ?? process.cwd();
     const res = await runSubprocess({
@@ -317,11 +349,14 @@ export function createClaudeExecutorAdapter(options = {}) {
       args,
       cwd,
       stdinText: prompt,
+      envOverlay,
       timeoutMs,
       maxOutputBytes,
       signal,
     });
 
+    let envelope = null;
+    try { envelope = JSON.parse(res.stdout); } catch { envelope = null; }
     const parsed = extractStructuredJson(res.stdout) ?? {};
     let filesChanged = Array.isArray(parsed.filesChanged)
       ? parsed.filesChanged.map((f) => String(f).replaceAll('\\', '/'))
@@ -340,6 +375,9 @@ export function createClaudeExecutorAdapter(options = {}) {
       timedOut: res.timedOut,
       cancelled: res.cancelled,
       durationMs: res.durationMs,
+      numTurns: envelope?.num_turns ?? null,
+      totalCostUsd: envelope?.total_cost_usd ?? null,
+      usage: envelope?.usage ?? null,
       summary: String(parsed.summary ?? (res.ok ? 'Execution completed.' : res.error ?? 'Execution failed.')).trim(),
       filesChanged,
       testResults: Array.isArray(parsed.testResults) ? parsed.testResults.map(String) : [],
@@ -352,13 +390,15 @@ export function createClaudeExecutorAdapter(options = {}) {
 
   adapter.adapterName = options.adapterName ?? 'claude-code-headless';
   adapter.isConfigured = () => Boolean(options.command ?? binary);
+  adapter.previewCommand = (ctx = {}) => ({ command: options.command ?? binary, args: buildArgs(ctx) });
   return adapter;
 }
 
 /**
- * Independent read-only reviewer adapter. Disables write/shell tools when
- * invoking Claude CLI, feeds only the read-only diff + task context on stdin,
- * and returns a structured verdict + blocking issues.
+ * Independent read-only reviewer adapter. Disables all write/shell tools (and
+ * defaults to `--tools ""` diff-only evaluation) when invoking Claude CLI,
+ * feeds only the read-only diff + task context on stdin, and returns a
+ * structured verdict + blocking issues.
  */
 export function createClaudeReviewerAdapter(options = {}) {
   const reviewerAgentId = String(options.reviewerAgentId ?? '').trim().toLowerCase();
@@ -368,22 +408,40 @@ export function createClaudeReviewerAdapter(options = {}) {
   const binary = options.binaryPath ?? detectClaudeBinary();
   const timeoutMs = Number(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxOutputBytes = Number(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
+  const allowReadTools = Boolean(options.allowReadTools);
+  const maxBudgetUsd = options.maxBudgetUsd !== undefined && options.maxBudgetUsd !== null
+    ? Number(options.maxBudgetUsd)
+    : null;
+  const isolateMcp = options.isolateMcp !== false;
   const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
+  const envOverlay = options.envOverlay ?? null;
+
+  const buildArgs = ({ task, worktree, diff }) => {
+    if (options.args) {
+      return typeof options.args === 'function' ? options.args({ task, worktree, diff }) : options.args;
+    }
+    const args = [
+      '-p',
+      '--output-format', 'json',
+      '--no-session-persistence',
+      '--disable-slash-commands',
+      '--tools', allowReadTools ? 'Read,Glob,Grep' : '',
+      '--disallowedTools', DEFAULT_CLAUDE_REVIEWER_DISALLOWED_TOOLS,
+    ];
+    if (isolateMcp) args.push('--strict-mcp-config');
+    if (maxBudgetUsd && Number.isFinite(maxBudgetUsd) && maxBudgetUsd > 0) {
+      args.push('--max-budget-usd', String(maxBudgetUsd));
+    }
+    args.push(...extraArgs);
+    return args;
+  };
 
   const adapter = async ({ task, worktree, diff, executionResult, signal }) => {
     const command = options.command ?? binary;
     if (!command) {
       throw new Error('Claude Code CLI binary not found for reviewer adapter.');
     }
-    const args = options.args
-      ? (typeof options.args === 'function' ? options.args({ task, worktree, diff }) : options.args)
-      : [
-          '-p',
-          '--output-format', 'json',
-          '--no-session-persistence',
-          '--disallowedTools', 'Edit', 'Write', 'Bash', 'NotebookEdit',
-          ...extraArgs,
-        ];
+    const args = buildArgs({ task, worktree, diff });
     const prompt = buildReviewPrompt(task, diff, executionResult);
     const cwd = worktree?.worktreePath ?? task.repoPath ?? process.cwd();
     const res = await runSubprocess({
@@ -391,11 +449,14 @@ export function createClaudeReviewerAdapter(options = {}) {
       args,
       cwd,
       stdinText: prompt,
+      envOverlay,
       timeoutMs,
       maxOutputBytes,
       signal,
     });
 
+    let envelope = null;
+    try { envelope = JSON.parse(res.stdout); } catch { envelope = null; }
     const parsed = extractStructuredJson(res.stdout) ?? {};
     const rawVerdict = String(parsed.verdict ?? (res.ok ? 'changes_requested' : 'rejected')).trim().toLowerCase();
     const verdict = ['approved', 'changes_requested', 'rejected'].includes(rawVerdict)
@@ -414,6 +475,10 @@ export function createClaudeReviewerAdapter(options = {}) {
       blockingIssues,
       comments,
       exitCode: res.exitCode,
+      durationMs: res.durationMs,
+      numTurns: envelope?.num_turns ?? null,
+      totalCostUsd: envelope?.total_cost_usd ?? null,
+      usage: envelope?.usage ?? null,
       stdoutExcerpt: sanitizeSensitiveText(res.stdout, 4000),
       stderrExcerpt: sanitizeSensitiveText(res.stderr, 4000),
     };
@@ -422,5 +487,6 @@ export function createClaudeReviewerAdapter(options = {}) {
   adapter.adapterName = options.adapterName ?? 'claude-code-readonly-reviewer';
   adapter.reviewerAgentId = reviewerAgentId;
   adapter.isConfigured = () => Boolean(options.command ?? binary);
+  adapter.previewCommand = (ctx = {}) => ({ command: options.command ?? binary, args: buildArgs(ctx) });
   return adapter;
 }

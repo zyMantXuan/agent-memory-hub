@@ -252,6 +252,8 @@ node bin/dispatcher.js `
 ```
 
 - `AGENT_MEMORY_TOKEN` 必填且不会传入子进程环境或写入日志。
+- 默认隔离参数：Executor 使用 `--strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode acceptEdits` 并显式通过 `--disallowedTools` 拦截 `git push/merge/rebase/branch -D/reset --hard`；Reviewer 默认使用 `--tools ""` + `--disallowedTools "Edit,Write,Bash,NotebookEdit"` 实现物理只读 diff 评审。
+- 隔离验收脚本：`node scripts/accept-phase3-claude.mjs --mode mock`（零费用模拟全路径）或 `--mode live --confirm-paid-call`（在 `%TEMP%` 临时 Git 仓库 + 临时 DB 跑 2 次真实 `claude.exe` 闭环，绝不触碰生产库或生产仓库）。
 - 未配置 `--repo` 时不会擅自对任何目录建 worktree；任务若引用白名单外仓库直接标记 `failed`。
 - 合并、推送与删除 `agent-task/*` 分支保留为人工操作。
 
@@ -302,8 +304,11 @@ agent-memory/
     instructions.js                     MCP instructions
     cli.js                              CLI 实现
     paths.js                            默认数据库路径解析
+  scripts/
+    local-embed-server.py               本地 fastembed HTTP 服务（127.0.0.1:11435）
+    accept-phase3-claude.mjs            Phase 3 隔离验收脚本（--mode mock / --mode live --confirm-paid-call）
   test/
-    worktree-adapters.test.js           Phase 3B 测试（真实 git worktree、超时/取消/输出上限/防注入、独立只读评审）
+    worktree-adapters.test.js           Phase 3B 测试（真实 git worktree、成功/失败/超时/取消、防注入、独立只读评审）
     dispatcher.test.js                  Phase 3A 测试（游标持久化、去重、并发派单互斥、崩溃恢复、状态机与权限）
     phase2.test.js                      Phase 2 测试（fencing 资源锁、能力名录/匹配、标准 handoff、HTTP/MCP/Hook）
     collab.test.js                      Phase 1 测试（任务依赖、原子抢单、租约接管、私信隔离、MCP/HTTP/Hook）

@@ -96,7 +96,32 @@
 
 - **目标仓库核验**：`<REPO_DIR>/agent-memory`，base branch `main`，主工作区干净。
 - **备份与迁移**：v5 → v6 迁移前已做在线一致性备份 `.backups/hub-v5-pre-v6-20261229/memory.db`（`integrity_check=ok`，schema 5，47 条记忆）；在临时副本验证无损升级至 schema 6（47 条记忆、37 条向量完好）后已平滑升级生产库。
-- **自动化回归**：`node --test` **35/35 全部通过**（覆盖：非任务事件过滤、游标持久化重启恢复、重复事件与 `dedupeKey` 去重、并发 dispatcher Leader Lease 防护、租约过期崩溃恢复与重试上限、严格状态机与终态不可逆、RBAC 越权与禁止自审、真实临时 Git 仓库 worktree 隔离与主工作区零污染、超时/取消/输出上限/防命令注入/token 脱敏、独立只读 reviewer 拦截与重试通过、清理 worktree 保留分支）。
-- **明确未完成 / 限制**：
-  - 首版无头 CLI Adapter 仅对接 Claude Code（本机已探测原生二进制 `claude.exe 2.1.357` 存在），未自动消耗真实模型 API 额度对生产仓库跑端到端自动改代码；端到端执行与评审闭环由真实 Git 仓库 + 模拟无头 CLI 子进程验证。
-  - Phase 3 刻意**不自动 push、merge 或删除用户分支**，相关外部/不可逆操作留给人工执行。
+
+### 7.1 模拟 CLI 与自动化回归测试（0 次真实模型调用）
+- 命令：`node --test` → **36/36 全部通过**；另运行 `node scripts/accept-phase3-claude.mjs --mode mock` 全项通过且临时目录清理干净。
+- 覆盖路径：
+  - 非任务事件过滤与持久化游标推进、重启恢复、重复事件与 `dedupeKey` 去重；
+  - 并发 dispatcher Leader Lease 互斥、并发抢单竞争、租约过期崩溃恢复与重试上限；
+  - 显式状态机守卫与终态不可逆、RBAC 越权拦截、私有任务隔离、禁止自审（`SELF_REVIEW_FORBIDDEN`）；
+  - 真实临时 Git 仓库 worktree 隔离（主工作区零修改、清理 worktree 保留分支）；
+  - **CLI 非零退出码失败（exit 2）**、**超时（`timed_out`）**、**运行中取消（`cancelled`）**、**review 阻塞（`changes_requested`）→ 重试复用同一 worktree → `approved` 通过**；
+  - `runSubprocess` 无 shell 注入、输出截断上限、剥离 `AGENT_MEMORY_TOKEN` 与日志/错误信息自动脱敏。
+
+### 7.2 真实 Claude Code CLI 隔离闭环验收（经用户批准执行）
+- 验收脚本：`node scripts/accept-phase3-claude.mjs --mode live --confirm-paid-call --timeout-ms 180000 --max-budget-usd 0.25`
+- 隔离环境：全新 `%TEMP%\agent-memory-accept-p3-*` 下的临时 SQLite DB + 临时 Git 仓库（`main` 分支）+ 独立 sibling worktree；子进程启用 `--strict-mcp-config --disable-slash-commands --no-session-persistence` 并将 `AGENT_MEMORY_DB` 指向临时库，**零触碰生产仓库与生产记忆库**。
+- 调用与计费：实际执行 **2 次**真实 `claude.exe 2.1.357` 调用（1 次 Executor `claude-code` + 1 次独立只读 Reviewer `codex`，`--tools ""` + `--disallowedTools "Edit,Write,Bash,NotebookEdit"`），总耗时约 62s；路由走 `https://api.deepseek.com/anthropic`（模型 `deepseek-flash[1M]`）。因该第三方兼容模型名未内置在 Claude CLI 价格表中（stderr 出现 `unrecognized_model` 提示），CLI 未返回精确 USD 账单字段，实际费用由 DeepSeek API 余额按量计费。
+- 实测结果：
+  - 任务 ID：`d6632249-cfb0-4ba5-b69e-c3e8bffb480b`
+  - 状态机轨迹：`null → queued → claimed → running → reviewing → succeeded`（`attemptCount: 1`）
+  - Worktree 与分支：`baseCommit: 09584c5...` → `headCommit: c25bb13...`（独立分支，未 push/merge）
+  - 最终 diff 核对：`README.md` 仅第 3 行从 `STATUS: PENDING` 精确改为 `STATUS: VERIFIED_PHASE3`
+  - Executor（`claude-code`）：`exitCode: 0`，返回规范 JSON（`summary`、`filesChanged: ["README.md"]`、`testResults`、`remainingIssues: []`）
+  - 独立只读 Reviewer（`codex`）：`exitCode: 0`，返回 `verdict: "approved"`、`blockingIssues: []` 及结构化审查意见
+  - 隔离与清理验证：`mainWorkspaceClean: true`、`branchPreserved: true`、`cleanup.removed: true`、`cleanup.branchDeleted: false`；清理前校验所有路径严格位于本次临时目录内，`tempRootCleaned: true`。
+
+### 7.3 明确未完成 / 限制
+- **首版仅对接 Claude Code CLI Adapter**：本机未安装 `codex` CLI，其他无头 CLI 尚未适配。
+- **异常分支仅在模拟 CLI 下实测**：CLI 非零退出、超时、运行中取消与 review 阻塞重试已由自动化/模拟测试 100% 覆盖；真实 `claude.exe` 仅在隔离临时仓库执行了 1 轮低风险成功闭环（未对生产仓库启动 agent）。
+- **无精确 CLI 费用回显**：通过兼容端点调用非 Anthropic 模型名时，Claude CLI 不输出精确账单金额。
+- **不自动合并、推送或删分支**：合并、推送与删除 `agent-task/*` 分支刻意保留为人工操作。

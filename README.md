@@ -16,7 +16,9 @@ Local-first, policy-enforced **Multi-Agent Shared Memory & Collaboration Hub** f
   - **Proactive auto-recall hooks** inject relevant memories, unread handoffs, assigned tasks, and active locks held by other agents at turn start
 - **Optimistic concurrency & auditability** (`expectedVersion`, `VERSION_CONFLICT` with current record, immutable version history, restore, audit log, incremental `events` cursor)
 - **Honest hybrid retrieval** (default **FTS5/BM25 lexical search** with CJK + code tokenizer; pluggable `fastembed` / Ollama / OpenAI embedding adapters with automatic fallback to FTS5)
-- **Verified**: `node --test` **35/35 passing** across Ubuntu & Windows CI (temp DBs & temp Git repos, zero pollution of production memories or main workspace)
+- **Verified**:
+  - **Simulated CLI & unit/integration tests**: `node --test` **36/36 passing** across Ubuntu & Windows CI (covers success, CLI non-zero exit failure, timeout, cancellation, review block → retry → approve, self-review prohibition, concurrency & crash recovery; isolated temp DBs & temp Git repos).
+  - **Real headless Claude Code CLI acceptance**: Verified in an isolated temp Git repo & temp DB (`scripts/accept-phase3-claude.mjs --mode live --confirm-paid-call`, 2 live calls: `claude.exe` executor + independent read-only `--tools ""` reviewer `codex`) — task transitioned `queued → claimed → running → reviewing → succeeded`, main workspace remained untouched, task branch preserved on worktree cleanup, and temp directory cleanly removed.
 
 > **Scope note**: Designed for local multi-agent workflows. Remote ChatGPT Web OAuth/HTTPS MCP connectors, full multi-tenant SaaS features, and automatic git push/merge/branch deletion are intentionally out of scope for v0.6.
 
