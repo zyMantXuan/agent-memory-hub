@@ -237,18 +237,105 @@ export function detectClaudeBinary(explicitPath = null) {
   return null;
 }
 
+const ACTIONABLE_REVIEW_VERDICTS = new Set(['changes_requested', 'rejected']);
+const MAX_REVIEW_SUMMARY_CHARS = 800;
+const MAX_REVIEW_ITEMS = 10;
+const MAX_REVIEW_ITEM_CHARS = 300;
+const MAX_FEEDBACK_BLOCK_CHARS = 2400;
+const MAX_LAST_ERROR_CHARS = 1200;
+
+function parsePositiveAttempt(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function formatSanitizedList(items, { emptyText, maxItems = MAX_REVIEW_ITEMS, maxItemChars = MAX_REVIEW_ITEM_CHARS }) {
+  if (!Array.isArray(items)) return emptyText;
+  const cleaned = items
+    .map((item) => sanitizeSensitiveText(String(item ?? '').trim(), maxItemChars))
+    .filter(Boolean);
+  if (cleaned.length === 0) return emptyText;
+  const shown = cleaned.slice(0, maxItems).map((item, i) => `${i + 1}. ${item}`);
+  if (cleaned.length > maxItems) {
+    shown.push(`... (${cleaned.length - maxItems} more omitted)`);
+  }
+  return shown.join('\n');
+}
+
 export function buildExecutionPrompt(task, worktree) {
   const criteria = Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length
     ? task.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')
     : '(None explicitly listed; keep changes minimal and verified.)';
-  return [
+  const attemptCount = parsePositiveAttempt(task.attemptCount) ?? 1;
+  const lines = [
     'You are executing an isolated coding task inside a dedicated git worktree.',
     '',
     `Task ID: ${task.id}`,
     `Title: ${task.title}`,
     `Goal: ${task.goal || task.description || task.title}`,
+    `Attempt: ${attemptCount}`,
     `Branch: ${worktree?.branch ?? '(none)'}`,
     `Acceptance Criteria:\n${criteria}`,
+  ];
+
+  // Only inject prior attempt feedback/errors on retries (attemptCount > 1), strictly bound to attemptCount - 1.
+  if (attemptCount > 1) {
+    const previousAttempt = attemptCount - 1;
+    const review = task.reviewResult && typeof task.reviewResult === 'object' && !Array.isArray(task.reviewResult)
+      ? task.reviewResult
+      : null;
+    const exec = task.executionResult && typeof task.executionResult === 'object' && !Array.isArray(task.executionResult)
+      ? task.executionResult
+      : null;
+    const verdict = review ? String(review.verdict ?? '').trim().toLowerCase() : '';
+    const reviewAttempt = review ? parsePositiveAttempt(review.attempt) : null;
+    const execAttempt = exec ? parsePositiveAttempt(exec.attempt) : null;
+    const prevExecFailed = Boolean(execAttempt === previousAttempt && exec.ok === false);
+    const reviewMatchesPreviousAttempt = Boolean(
+      review &&
+      ACTIONABLE_REVIEW_VERDICTS.has(verdict) &&
+      (reviewAttempt !== null ? reviewAttempt === previousAttempt : !prevExecFailed),
+    );
+
+    if (reviewMatchesPreviousAttempt) {
+      const reviewer = sanitizeSensitiveText(String(review.reviewerAgentId ?? 'reviewer').trim() || 'reviewer', 80);
+      const summary = sanitizeSensitiveText(String(review.summary ?? '').trim() || '(none)', MAX_REVIEW_SUMMARY_CHARS);
+      const blocking = formatSanitizedList(review.blockingIssues, { emptyText: '(none listed)' });
+      const comments = formatSanitizedList(review.comments, { emptyText: '(none)', maxItems: 8, maxItemChars: 250 });
+      const feedbackBlock = sanitizeSensitiveText(
+        [
+          `Previous Review Feedback (from Attempt ${previousAttempt}; MUST address every blocking issue in this retry):`,
+          `Verdict: ${verdict} (by ${reviewer})`,
+          `Summary: ${summary}`,
+          `Blocking Issues:\n${blocking}`,
+          `Comments:\n${comments}`,
+        ].join('\n'),
+        MAX_FEEDBACK_BLOCK_CHARS,
+      );
+      lines.push('', feedbackBlock);
+    } else {
+      let previousError = null;
+      if (execAttempt !== null) {
+        if (execAttempt === previousAttempt) {
+          const execError = typeof exec.error === 'string' && exec.error.trim() ? exec.error.trim() : null;
+          previousError = execError ?? (exec.ok === false && task.lastError ? String(task.lastError).trim() : null);
+        }
+      } else if (task.lastError) {
+        const reviewIsFromOlderAttempt = Boolean(reviewAttempt !== null && reviewAttempt !== previousAttempt);
+        const reviewWasApproved = verdict === 'approved';
+        if (!reviewIsFromOlderAttempt && !reviewWasApproved) {
+          previousError = String(task.lastError).trim();
+        }
+      }
+      if (previousError) {
+        const sanitizedError = sanitizeSensitiveText(previousError, MAX_LAST_ERROR_CHARS);
+        lines.push('', `Previous Attempt Error (from Attempt ${previousAttempt}):\n${sanitizedError}`);
+      }
+    }
+  }
+
+  lines.push(
     '',
     'Strict Safety Rules:',
     '- Work ONLY inside the current working directory (the isolated worktree).',
@@ -258,7 +345,8 @@ export function buildExecutionPrompt(task, worktree) {
     '',
     'Return ONLY a JSON object with this exact shape:',
     '{"summary":"...","filesChanged":["..."],"testResults":["..."],"remainingIssues":["..."]}',
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 export function buildReviewPrompt(task, diff, executionResult) {

@@ -141,11 +141,14 @@ test('concurrent dispatcher leader lease, concurrent claim race, and crash recov
         (err) => err.code === 'TASK_ALREADY_CLAIMED',
       );
 
-      // Simulate agent-a crashing mid-run (running + expired lease)
+      // Simulate agent-a crashing mid-run (running + expired lease) with a stale reviewResult left from an earlier round
       const running = hubA.transitionTask(task.id, 'running', {
         expectedVersion: claimA.task.version,
         incrementAttempt: true,
         reason: 'started work',
+        patch: {
+          reviewResult: { attempt: 0, verdict: 'changes_requested', summary: 'Stale pre-crash review' },
+        },
       });
       assert.equal(running.attemptCount, 1);
       seed.store.db
@@ -153,6 +156,7 @@ test('concurrent dispatcher leader lease, concurrent claim race, and crash recov
         .run(new Date(Date.now() - 10_000).toISOString(), task.id);
 
       // Release dispA lease and have dispB recover the stale task -> re-queued cleanly (attempt 1 < maxAttempts 2)
+      // Crash recovery clears stale reviewResult and binds crash error to attempt 1 so attempt 2 sees why attempt 1 failed
       dispA.stop();
       const recPoll = await dispB.pollOnce();
       assert.equal(recPoll.acquired, true);
@@ -162,6 +166,10 @@ test('concurrent dispatcher leader lease, concurrent claim race, and crash recov
       // Exhaust maxAttempts (2/2) and expire lease again -> recovery marks task as failed
       const claimed2 = hubB.getTask(task.id);
       assert.equal(claimed2.status, 'claimed');
+      assert.equal(claimed2.reviewResult, null);
+      assert.match(claimed2.lastError, /Crash recovery: lease expired/i);
+      assert.equal(claimed2.executionResult.attempt, 1);
+      assert.equal(claimed2.executionResult.ok, false);
       const run2 = hubB.transitionTask(task.id, 'running', {
         expectedVersion: claimed2.version,
         incrementAttempt: true,
@@ -318,6 +326,141 @@ test('state machine guards, audit transitions, version conflicts, RBAC permissio
       if (started) await new Promise((resolve) => started.server.close(resolve));
       admin?.close();
       reader?.close();
+      execHub?.close();
+      revHub?.close();
+      seed.close();
+    }
+  });
+});
+
+test('crash recovery preserves review on claimed expiry, resetAttempts clears all context, legacy executionResult is preserved, and HTTP /retry whitelists fields', async () => {
+  await withTempDir(async (dir) => {
+    const dbPath = path.join(dir, 'memory.db');
+    const seed = new SharedMemoryHub({ dbPath, agent: 'admin' });
+    let execHub;
+    let revHub;
+    let started;
+    try {
+      seed.createAgent({ id: 'executor', name: 'Executor', permissions: ['read', 'search', 'create', 'update'] });
+      seed.createAgent({ id: 'reviewer', name: 'Reviewer', permissions: ['read', 'search', 'create', 'update'] });
+      const execTok = seed.createToken('executor').token;
+      const revTok = seed.createToken('reviewer').token;
+      execHub = new SharedMemoryHub({ dbPath, token: execTok });
+      revHub = new SharedMemoryHub({ dbPath, token: revTok });
+
+      // 1) claimed lease expiry after attempt 1 review block MUST preserve attempt 1 reviewResult
+      const { task: t1 } = execHub.enqueueTask({ title: 'Claimed expiry preserves review', maxAttempts: 3 });
+      const c1 = execHub.claimTask(t1.id, { leaseSeconds: 60 });
+      const r1 = execHub.transitionTask(t1.id, 'running', { expectedVersion: c1.task.version, incrementAttempt: true });
+      const rv1 = execHub.transitionTask(t1.id, 'reviewing', {
+        expectedVersion: r1.version,
+        patch: { resultSummary: 'Round 1 work', executionResult: { attempt: 1, ok: true, summary: 'Round 1 work' } },
+      });
+      const blocked = revHub.submitTaskReview(
+        t1.id,
+        { verdict: 'changes_requested', summary: 'Need null guard', blockingIssues: ['Guard null input'] },
+        rv1.version,
+      );
+      assert.equal(blocked.reviewResult.attempt, 1);
+
+      const requeued = execHub.retryTask(t1.id, { expectedVersion: blocked.version, reason: 'Will fix' });
+      const claimedBeforeCrash = execHub.claimTask(t1.id, { leaseSeconds: 60, expectedVersion: requeued.version });
+      assert.equal(claimedBeforeCrash.task.status, 'claimed');
+      assert.equal(claimedBeforeCrash.task.attemptCount, 1);
+
+      // Expire lease while still in `claimed` (attempt 2 has NOT started)
+      seed.store.db
+        .prepare('UPDATE tasks SET lease_expires_at = ? WHERE id = ?')
+        .run(new Date(Date.now() - 10_000).toISOString(), t1.id);
+
+      const disp = new TaskDispatcher({ hub: execHub, dispatcherId: 'claimed-recovery-check' });
+      const recovered = disp.recoverStaleTasks();
+      assert.equal(recovered.length, 1);
+      assert.equal(recovered[0].action, 'requeued');
+
+      const afterClaimRecovery = execHub.getTask(t1.id);
+      assert.equal(afterClaimRecovery.status, 'queued');
+      assert.equal(afterClaimRecovery.attemptCount, 1);
+      assert.equal(afterClaimRecovery.reviewResult.attempt, 1);
+      assert.equal(afterClaimRecovery.reviewResult.verdict, 'changes_requested');
+      assert.deepEqual(afterClaimRecovery.reviewResult.blockingIssues, ['Guard null input']);
+      assert.doesNotMatch(String(afterClaimRecovery.lastError ?? ''), /Crash recovery/i);
+
+      // 2) claimed lease expiry before attempt 1 ever ran (attemptCount === 0) leaves lastError null
+      const { task: tFresh } = execHub.enqueueTask({ title: 'Fresh claimed expiry', maxAttempts: 2 });
+      execHub.claimTask(tFresh.id, { leaseSeconds: 60 });
+      seed.store.db
+        .prepare('UPDATE tasks SET lease_expires_at = ? WHERE id = ?')
+        .run(new Date(Date.now() - 10_000).toISOString(), tFresh.id);
+      const recoveredFresh = disp.recoverStaleTasks();
+      assert.equal(recoveredFresh.length, 1);
+      const afterFreshRecovery = execHub.getTask(tFresh.id);
+      assert.equal(afterFreshRecovery.status, 'queued');
+      assert.equal(afterFreshRecovery.attemptCount, 0);
+      assert.equal(afterFreshRecovery.lastError, null);
+      disp.stop();
+
+      // 3) resetAttempts=true clears attemptCount, lastError, reviewResult, executionResult and resultSummary
+      const reset = execHub.retryTask(t1.id, {
+        expectedVersion: afterClaimRecovery.version,
+        resetAttempts: true,
+        reason: 'Full reset',
+      });
+      assert.equal(reset.status, 'queued');
+      assert.equal(reset.attemptCount, 0);
+      assert.equal(reset.lastError, null);
+      assert.equal(reset.reviewResult, null);
+      assert.equal(reset.executionResult, null);
+      assert.equal(reset.resultSummary, null);
+
+      // 4) Legacy executionResult (no .attempt field) retains original fields when retryTask binds lastError
+      const { task: tLegacy } = execHub.enqueueTask({ title: 'Legacy exec result', maxAttempts: 3 });
+      const cl = execHub.claimTask(tLegacy.id, { leaseSeconds: 60 });
+      const rl = execHub.transitionTask(tLegacy.id, 'running', { expectedVersion: cl.task.version, incrementAttempt: true });
+      const fl = execHub.transitionTask(tLegacy.id, 'failed', {
+        expectedVersion: rl.version,
+        lastError: 'Legacy CLI timed out',
+        patch: {
+          executionResult: { summary: 'Legacy partial run', filesChanged: ['old.js'], exitCode: -1 },
+        },
+      });
+      const retriedLegacy = execHub.retryTask(tLegacy.id, { expectedVersion: fl.version, reason: 'Retry legacy' });
+      assert.equal(retriedLegacy.lastError, 'Legacy CLI timed out');
+      assert.equal(retriedLegacy.executionResult.attempt, 1);
+      assert.equal(retriedLegacy.executionResult.ok, false);
+      assert.equal(retriedLegacy.executionResult.error, 'Legacy CLI timed out');
+      assert.equal(retriedLegacy.executionResult.summary, 'Legacy partial run');
+      assert.deepEqual(retriedLegacy.executionResult.filesChanged, ['old.js']);
+      assert.equal(retriedLegacy.executionResult.exitCode, -1);
+
+      // 5) HTTP POST /api/tasks/:id/retry strictly whitelists fields (ignores spoofed executionResult & lastError)
+      started = await startHubHttpServer({ dbPath, port: 0, rateLimitMax: 500 });
+      const { task: tHttp } = execHub.enqueueTask({ title: 'HTTP retry whitelist', maxAttempts: 3 });
+      const ch = execHub.claimTask(tHttp.id, { leaseSeconds: 60 });
+      const rh = execHub.transitionTask(tHttp.id, 'running', { expectedVersion: ch.task.version, incrementAttempt: true });
+      const fh = execHub.transitionTask(tHttp.id, 'failed', {
+        expectedVersion: rh.version,
+        lastError: 'Real failure',
+        patch: { executionResult: { attempt: 1, ok: false, error: 'Real failure' } },
+      });
+      const httpRes = await fetch(`${started.url}/api/tasks/${tHttp.id}/retry`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${execTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expectedVersion: fh.version,
+          reason: 'Safe HTTP retry',
+          executionResult: { hacked: true },
+          lastError: 'Spoofed error via HTTP',
+        }),
+      });
+      assert.equal(httpRes.status, 200);
+      const httpBody = await httpRes.json();
+      assert.equal(httpBody.task.status, 'queued');
+      assert.equal(httpBody.task.lastError, 'Real failure');
+      assert.equal(httpBody.task.executionResult.hacked, undefined);
+      assert.equal(httpBody.task.executionResult.error, 'Real failure');
+    } finally {
+      if (started) await new Promise((resolve) => started.server.close(resolve));
       execHub?.close();
       revHub?.close();
       seed.close();

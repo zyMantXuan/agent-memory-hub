@@ -464,7 +464,16 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
       match = /^\/api\/tasks\/([^/]+)\/retry$/.exec(pathname);
       if (match && method === 'POST') {
         const body = await readJson(req);
-        await withAuth(req, res, (hub) => ({ task: hub.retryTask(decodeURIComponent(match[1]), body) }));
+        await withAuth(req, res, (hub) => ({
+          task: hub.retryTask(decodeURIComponent(match[1]), {
+            expectedVersion: body.expectedVersion,
+            reason: body.reason,
+            resetAttempts: body.resetAttempts,
+            clearAssignee: body.clearAssignee,
+            clearLastError: body.clearLastError,
+            clearReviewResult: body.clearReviewResult,
+          }),
+        }));
         return;
       }
       match = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(pathname);

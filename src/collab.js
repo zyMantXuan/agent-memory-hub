@@ -1186,12 +1186,76 @@ export class CollaborationStore {
       error.maxAttempts = maxAttempts;
       throw error;
     }
+    const existingReview = parseJsonObject(raw.review_result, null);
+    const existingExec = parseJsonObject(raw.execution_result, null);
     const patch = {
       status: 'queued',
       assigneeAgentId: options.clearAssignee === false ? raw.assignee_agent_id : null,
-      lastError: null,
-      ...(options.resetAttempts ? { attemptCount: 0 } : {}),
     };
+
+    if (options.resetAttempts) {
+      patch.attemptCount = 0;
+      patch.lastError = null;
+      patch.reviewResult = null;
+      patch.executionResult = null;
+      patch.resultSummary = null;
+    } else {
+      const reviewAttempt = existingReview && existingReview.attempt !== undefined && existingReview.attempt !== null && existingReview.attempt !== ''
+        ? Number(existingReview.attempt)
+        : null;
+      const reviewMatchesAttempt = Boolean(
+        existingReview &&
+        (reviewAttempt === null || !Number.isInteger(reviewAttempt) || reviewAttempt === attempts),
+      );
+      const execAttempt = existingExec && existingExec.attempt !== undefined && existingExec.attempt !== null && existingExec.attempt !== ''
+        ? Number(existingExec.attempt)
+        : null;
+      const hasCurrentExecAttempt = Boolean(
+        existingExec && execAttempt !== null && Number.isInteger(execAttempt) && execAttempt > 0 && execAttempt === attempts,
+      );
+      const canPreserveExistingExec = Boolean(
+        existingExec && (execAttempt === null || !Number.isInteger(execAttempt) || execAttempt === attempts),
+      );
+      // Only running/in_progress represents an interrupted execution attempt; claimed lease expiry never started a new attempt.
+      const staleInFlightRetry = ['running', 'in_progress'].includes(raw.status);
+      const staleReviewMismatch = Boolean(existingReview && !reviewMatchesAttempt);
+
+      let nextLastError = (staleInFlightRetry || staleReviewMismatch) ? null : (raw.last_error ?? null);
+      if (options.clearLastError) {
+        nextLastError = null;
+      } else if (options.lastError !== undefined) {
+        nextLastError = options.lastError === null ? null : sanitizeSensitiveText(options.lastError, 2000);
+      }
+      patch.lastError = nextLastError;
+
+      if (options.clearReviewResult || staleReviewMismatch || staleInFlightRetry) {
+        patch.reviewResult = null;
+      }
+
+      if (options.lastError !== undefined && options.lastError !== null && attempts > 0) {
+        // Explicit retry error (e.g. crash recovery during running): bind failure directly to the interrupted attempt.
+        patch.executionResult = {
+          ...(canPreserveExistingExec ? existingExec : {}),
+          attempt: attempts,
+          ok: false,
+          error: sanitizeSensitiveText(options.lastError, 1500),
+        };
+      } else if (
+        nextLastError &&
+        attempts > 0 &&
+        !hasCurrentExecAttempt &&
+        !(existingReview && reviewMatchesAttempt && !options.clearReviewResult && !staleInFlightRetry)
+      ) {
+        // Manual failed -> retryTask or legacy executionResult without attempt: preserve compatible fields and bind error.
+        patch.executionResult = {
+          ...(canPreserveExistingExec ? existingExec : {}),
+          attempt: attempts,
+          ok: false,
+          error: sanitizeSensitiveText(nextLastError, 1500),
+        };
+      }
+    }
+
     const task = this.updateTask(id, patch, {
       expectedVersion: options.expectedVersion ?? Number(raw.version),
       actor,

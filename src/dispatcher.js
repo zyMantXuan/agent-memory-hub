@@ -91,10 +91,19 @@ export class TaskDispatcher {
     for (const task of stale) {
       try {
         if (task.attemptCount < task.maxAttempts) {
-          const retried = this.hub.retryTask(task.id, {
-            expectedVersion: task.version,
-            reason: `Crash recovery: lease expired at ${task.leaseExpiresAt}`,
-          });
+          const isClaimedOnly = task.status === 'claimed';
+          const retryOptions = isClaimedOnly
+            ? {
+                expectedVersion: task.version,
+                reason: `Crash recovery: claim lease expired at ${task.leaseExpiresAt}`,
+              }
+            : {
+                expectedVersion: task.version,
+                reason: `Crash recovery: lease expired at ${task.leaseExpiresAt}`,
+                lastError: `Crash recovery: lease expired at ${task.leaseExpiresAt} during attempt ${task.attemptCount}`,
+                clearReviewResult: true,
+              };
+          const retried = this.hub.retryTask(task.id, retryOptions);
           recovered.push({ taskId: task.id, action: 'requeued', status: retried.status, version: retried.version });
           this._log('warn', `Recovered stale task ${task.id} -> queued`, { taskId: task.id });
         } else {
@@ -365,16 +374,22 @@ export class TaskDispatcher {
         ? await this.worktreeManager.getHeadCommit(worktree.worktreePath)
         : (execOutput?.headCommit ?? current.headCommit);
 
+      const execOk = execOutput?.ok !== false && (execOutput?.exitCode === undefined || execOutput.exitCode === 0);
+      const execErr = execOk
+        ? null
+        : sanitizeSensitiveText(execOutput?.error ?? `Executor exited with code ${execOutput?.exitCode ?? -1}`, 1500);
+
       const structured = {
+        attempt: current.attemptCount,
+        ok: execOk,
         summary: String(execOutput?.summary ?? '').trim() || 'Execution completed.',
         filesChanged: Array.isArray(execOutput?.filesChanged) ? execOutput.filesChanged : [],
         testResults: Array.isArray(execOutput?.testResults) ? execOutput.testResults : [],
         remainingIssues: Array.isArray(execOutput?.remainingIssues) ? execOutput.remainingIssues : [],
-        exitCode: execOutput?.exitCode ?? 0,
+        exitCode: execOutput?.exitCode ?? (execOk ? 0 : -1),
         durationMs: execOutput?.durationMs ?? null,
+        error: execErr,
       };
-
-      const execOk = execOutput?.ok !== false && (execOutput?.exitCode === undefined || execOutput.exitCode === 0);
 
       this.hub.collab.finishTaskRun(execRun.id, {
         status: execOk ? 'succeeded' : (execOutput?.timedOut ? 'timed_out' : 'failed'),
@@ -383,13 +398,13 @@ export class TaskDispatcher {
         stdoutExcerpt: execOutput?.stdoutExcerpt ?? null,
         stderrExcerpt: execOutput?.stderrExcerpt ?? null,
         structuredOutput: structured,
-        error: execOk ? null : (execOutput?.error ?? `Executor exited with code ${structured.exitCode}`),
+        error: execErr,
       });
 
       if (!execOk) {
         return this._handleExecutionFailure(
           current,
-          execOutput?.error ?? `Executor failed with exit code ${structured.exitCode}`,
+          execErr ?? `Executor failed with exit code ${structured.exitCode}`,
           worktree,
           headCommit,
           structured,
@@ -411,10 +426,12 @@ export class TaskDispatcher {
         current = this.hub.transitionTask(current.id, 'reviewing', {
           expectedVersion: current.version,
           reason: `submitting to independent reviewer ${reviewerAgentId}`,
+          lastError: null,
           patch: {
             reviewerAgentId,
             headCommit,
             executionResult: structured,
+            reviewResult: null,
             resultSummary: structured.summary,
           },
         });
@@ -446,6 +463,7 @@ export class TaskDispatcher {
         const verdict = String(reviewOut?.verdict ?? 'rejected').toLowerCase();
         const blockingIssues = Array.isArray(reviewOut?.blockingIssues) ? reviewOut.blockingIssues : [];
         const reviewRecord = {
+          attempt: current.attemptCount,
           verdict,
           summary: String(reviewOut?.summary ?? '').trim() || `Review verdict: ${verdict}`,
           blockingIssues,
@@ -490,11 +508,12 @@ export class TaskDispatcher {
       current = this.hub.transitionTask(current.id, 'succeeded', {
         expectedVersion: current.version,
         reason: 'execution succeeded',
+        lastError: null,
         patch: {
           headCommit,
           executionResult: structured,
+          reviewResult: null,
           resultSummary: structured.summary,
-          lastError: null,
         },
       });
       return { outcome: 'succeeded', task: current, executionResult: structured };
@@ -523,14 +542,29 @@ export class TaskDispatcher {
       if (latest.status === 'cancelled' || latest.status === 'succeeded' || latest.status === 'done') {
         return { outcome: `preserved_${latest.status}`, task: latest };
       }
+      const sanitizedErr = sanitizeSensitiveText(errMessage, 1500);
+      const baseExec = executionResult && typeof executionResult === 'object'
+        ? executionResult
+        : (latest.status === 'reviewing' &&
+            latest.executionResult &&
+            Number(latest.executionResult.attempt) === latest.attemptCount
+            ? latest.executionResult
+            : {});
+      const failedExecutionResult = {
+        ...baseExec,
+        attempt: latest.attemptCount,
+        ok: false,
+        error: sanitizedErr,
+      };
       const patch = {
         ...(headCommit ? { headCommit } : {}),
-        ...(executionResult ? { executionResult } : {}),
+        executionResult: failedExecutionResult,
+        reviewResult: null,
       };
       const failed = this.hub.transitionTask(latest.id, 'failed', {
         expectedVersion: latest.version,
         reason: 'execution failed',
-        lastError: errMessage,
+        lastError: sanitizedErr,
         patch,
       });
       if (this.cleanupWorktreeOnFailure && worktree && this.worktreeManager) {

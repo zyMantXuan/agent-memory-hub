@@ -1147,6 +1147,7 @@ export class SharedMemoryHub {
     const approved = verdict === 'approved' && blockingIssues.length === 0;
     const nextStatus = approved ? 'succeeded' : (reviewInput.requeue ? 'queued' : 'failed');
     const reviewRecord = {
+      attempt: Math.max(0, Number(raw.attempt_count ?? 0)),
       verdict,
       summary,
       blockingIssues,

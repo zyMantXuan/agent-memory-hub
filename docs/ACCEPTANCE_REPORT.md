@@ -120,8 +120,38 @@
   - 独立只读 Reviewer（`codex`）：`exitCode: 0`，返回 `verdict: "approved"`、`blockingIssues: []` 及结构化审查意见
   - 隔离与清理验证：`mainWorkspaceClean: true`、`branchPreserved: true`、`cleanup.removed: true`、`cleanup.branchDeleted: false`；清理前校验所有路径严格位于本次临时目录内，`tempRootCleaned: true`。
 
-### 7.3 明确未完成 / 限制
-- **首版仅对接 Claude Code CLI Adapter**：本机未安装 `codex` CLI，其他无头 CLI 尚未适配。
-- **异常分支仅在模拟 CLI 下实测**：CLI 非零退出、超时、运行中取消与 review 阻塞重试已由自动化/模拟测试 100% 覆盖；真实 `claude.exe` 仅在隔离临时仓库执行了 1 轮低风险成功闭环（未对生产仓库启动 agent）。
-- **无精确 CLI 费用回显**：通过兼容端点调用非 Anthropic 模型名时，Claude CLI 不输出精确账单金额。
+### 7.3 真实代码任务小范围试运行（D 盘可丢弃测试仓库，2026-12-29，经用户批准）
+- **试运行目标**：在非生产、可丢弃的独立 Git 仓库（`D:\agent-memory-phase3-pilot\repo`，base branch `main`，初始提交 `fcc646f`，含 `src/utils.js` + `test/utils.test.js` + `README.md`）与临时 SQLite 库中，依次用 3 个独立真实任务验证 Phase 3 的日常可操作性；**零触碰生产仓库与生产记忆库**。
+- **重试上下文补丁（试运行前初版 + 复盘后按轮次加固）**：
+  - 试运行前：在 `src/adapters.js` 的 `buildExecutionPrompt()` 补齐上轮评审反馈透传，支撑场景 2 真实打回修复。
+  - 试运行复盘加固（纯本地自动化测试覆盖，`node --test` 增至 **39/39 全部通过**，且 `accept-phase3-claude.mjs --mode mock` 4/4 通过，未额外消耗真实模型调用）：在 `src/collab.js`、`src/hub.js`、`src/dispatcher.js`、`src/adapters.js`、`src/http-server.js` 中把 `reviewResult` 与 `executionResult`/`lastError` 显式绑定到 `attempt` 轮次；`retryTask` 保留并兼容旧版无 `.attempt` 的 `executionResult` 字段，`resetAttempts: true` 全量清空历史重试上下文；崩溃恢复严格区分 `claimed` 过期（保留上轮有效评审）与 `running`/`in_progress` 中途崩溃（清空旧评审并绑定崩溃错误）；新一轮进入 `reviewing` / `succeeded` / 执行失败时自动清空旧 `reviewResult` 避免第 3 轮串用；HTTP `POST /api/tasks/:id/retry` 仅放行显式字段白名单；`buildExecutionPrompt()` 严格仅在 `attemptCount > 1` 且 `verdict` 为有效非 `approved`（`changes_requested` / `rejected`）且匹配 `attemptCount - 1` 时注入评审反馈，并对反馈和错误信息做脱敏与长度截断。
+- **真实调用与计费**：共发起 **7 次**真实 `claude.exe 2.1.357` 调用（走 `https://api.deepseek.com/anthropic`，模型 `deepseek-flash[1M]`），总耗时约 1 分 50 秒；因第三方兼容模型名未在 Claude CLI 价格表中注册（stderr 提示 `unrecognized_model`），CLI 无法返回精确 USD 费用，实际费用须从 DeepSeek 控制台账单核对。
+- **3 个独立场景结果（全部通过，无提前中止）**：
+  1. **场景 1（正常低风险代码任务完成，2 次调用）**：
+     - 任务 ID：`32d460d8-adcb-43eb-b7f0-12c1e11b08f1`（`attemptCount: 1`，重试 `0` 次）
+     - 状态轨迹：`null → queued → claimed → running → reviewing → succeeded`
+     - 身份与退出码：Executor `claude-code`（`exitCode: 0`，约 `16.9s`）→ 独立只读 Reviewer `codex`（`exitCode: 0`，`verdict: approved`）
+     - Diff 与独立验证：在分支 `agent-task/32d460d8-adcb-43eb-b7f0`（`fcc646f → 72ee771`）于 `src/utils.js` 新增 `clamp(value, min, max)` 并在 `test/utils.test.js` 补充边界与 `RangeError` 单测；独立运行 `node --test` **5/5 通过**
+     - 隔离与清理：`main` 未改动；worktree 已安全移除，任务分支保留（`branchDeleted: false`）
+  2. **场景 2（Reviewer 要求修改 → 重试复用 Worktree → 另一 Agent 复审通过，4 次调用）**：
+     - 任务 ID：`0dae32b9-975b-401e-b971-9eea7721ea5d`（`attemptCount: 2`，重试 `1` 次）
+     - 状态轨迹：`null → queued → claimed → running → reviewing → failed → queued → claimed → running → reviewing → succeeded`
+     - 第 1 轮（任务说明故意引导先提交最小骨架以真实触发评审打回链路）：Executor `claude-code`（`exitCode: 0`，提交 `a2273a5`）提交最小版 `parsePositiveInt` → 独立只读 Reviewer `codex`（`exitCode: 0`，`verdict: changes_requested`，准确拦截 3 项校验与测试缺失）→ 任务转 `failed` 且保留 worktree
+     - 第 2 轮：`retryTask` 复用**同一 worktree**（`reusedSameWorktree: true`）与同一分支 `agent-task/0dae32b9-975b-401e-b971`；Executor `claude-code`（`exitCode: 0`，约 `24.2s`，提交 `8deabb3`）按注入的 `Previous Review Feedback` 补齐严格正整数校验与全部单测 → 另一独立只读 Reviewer `antigravity`（`exitCode: 0`，`verdict: approved`，`blockingIssues: []`）→ 任务转 `succeeded`
+     - 独立验证：在提交 `8deabb3` 上运行 `node --test` **9/9 通过**；`main` 未改动；worktree 已移除，任务分支保留
+  3. **场景 3（可控短超时终止与现场保留策略，1 次调用）**：
+     - 任务 ID：`8f70b7db-d7d6-4931-af17-fcf705d87861`（`attemptCount: 1`，重试 `0` 次，`timeoutMs: 2500`）
+     - 状态轨迹：`null → queued → claimed → running → failed`
+     - 身份与退出码：Executor `claude-code` 运行记录 `status: timed_out`、`exitCode: -1`、`error: "Process timed out after 2500ms"`，未进入评审阶段
+     - 隔离与清理：超时后按默认策略 `cleanupWorktreeOnFailure: false` 保留 worktree（`worktreeKeptAfterFailure: true`），随后经绝对路径校验显式移除 worktree 并保留分支 `agent-task/8f70b7db-d7d6-4931-af17`；`main` 未改动
+- **最终现场核验**：临时 SQLite 库与 3 个 worktree 目录均已清理（路径均严格校验位于 `D:\agent-memory-phase3-pilot` 内）；测试仓库 `main` 仍停留在 `fcc646f` 且 `git status` 为空，3 个 `agent-task/*` 分支均保留供人工检查，未执行 `merge`、`push` 或删分支。
+
+### 7.4 明确未完成 / 限制与运行建议（区分真实试运行与模拟覆盖）
+- **当前运行定位**：Phase 3 小范围试运行已通过，可进入**人工检查与合并准备**；**暂不建议直接开启常驻自动派单**。
+- **首版仅对接单一 CLI / 模型后端（非异构 Reviewer）**：本机未安装 `codex` CLI，独立 Reviewer 身份（`codex` / `antigravity`）当前虽在服务端强制独立 Agent 身份并以 `--tools ""` 物理只读运行，但**底层实际仍是同一 Claude CLI 子进程与同一底层模型/供应商，并非跨模型或跨供应商的异构审查**。
+- **真实试运行 vs 模拟覆盖边界**：
+  - 已由**真实 `claude.exe` 试运行**覆盖：正常代码实现与单测、独立只读评审通过、评审阻塞（`changes_requested`）→ 重试复用 worktree → 更换 Reviewer 复审通过、可控短超时终止与失败 worktree 保留/显式清理。
+  - 仅由**自动化/模拟 CLI 测试**覆盖：CLI 非超时非零退出码（exit 2）、运行中主动取消（`AbortSignal` → `cancelled`）、并发 dispatcher Leader Lease 竞争、进程崩溃租约过期回收，以及复盘后新增的 3 轮跨轮次防过期上下文（评审打回 → 执行失败清旧评审 → 第 3 轮仅见第 2 轮错误）回归。
+- **第三方兼容端点无精确 CLI 费用回显**：走 DeepSeek 兼容模型时触发 `unrecognized_model`，`--max-budget-usd` 不可作为精确账单硬限额；须依赖 `--timeout-ms`、`maxAttempts` 与服务商控制台账单/额度控制费用。
+- **失败任务 Worktree 需显式清理**：默认 `cleanupWorktreeOnFailure: false` 以保留排障/重试现场；若放弃失败任务，需人工或运维脚本调用清理逻辑（仅删 worktree，保留分支）。
 - **不自动合并、推送或删分支**：合并、推送与删除 `agent-task/*` 分支刻意保留为人工操作。

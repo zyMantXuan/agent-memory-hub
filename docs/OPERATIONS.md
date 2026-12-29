@@ -253,7 +253,15 @@ node bin/dispatcher.js `
 
 - `AGENT_MEMORY_TOKEN` 必填且不会传入子进程环境或写入日志。
 - 默认隔离参数：Executor 使用 `--strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode acceptEdits` 并显式通过 `--disallowedTools` 拦截 `git push/merge/rebase/branch -D/reset --hard`；Reviewer 默认使用 `--tools ""` + `--disallowedTools "Edit,Write,Bash,NotebookEdit"` 实现物理只读 diff 评审。
-- 隔离验收脚本：`node scripts/accept-phase3-claude.mjs --mode mock`（零费用模拟全路径）或 `--mode live --confirm-paid-call`（在 `%TEMP%` 临时 Git 仓库 + 临时 DB 跑 2 次真实 `claude.exe` 闭环，绝不触碰生产库或生产仓库）。
+- 重试与按轮次反馈透传：
+  - `reviewResult` 与执行失败的 `executionResult`/`lastError` 均显式绑定到对应 `attempt` 轮次；`retryTask` 保留并兼容旧版无 `.attempt` 的 `executionResult`（`resetAttempts: true` 时统一清空历史重试上下文）；HTTP `POST /api/tasks/:id/retry` 仅接受显式字段白名单。
+  - 崩溃恢复区分阶段：`claimed` 租约过期（尚未开始执行）仅重排队并保留上轮有效评审/错误；`running`/`in_progress` 执行中途崩溃才清空旧评审并把崩溃原因绑定到当前 `attempt`。
+  - 新一轮产生结果（进入 `reviewing`、`succeeded` 或执行失败）时自动清空旧 `reviewResult` 与过期上下文，避免第 3 轮拿到第 1 轮过期反馈。
+  - `buildExecutionPrompt()` 仅在 `attemptCount > 1` 且 `attempt === attemptCount - 1` 时注入上轮上下文：评审反馈仅在 `verdict` 有效且非 `approved`（`changes_requested` / `rejected`）时注入，否则回退注入上轮执行错误；所有注入文本统一做凭据脱敏与长度截断。
+- 失败/超时 Worktree 策略：默认 `cleanupWorktreeOnFailure: false`，失败或超时后会保留 worktree 便于人工排障或重试复用；确定放弃任务时，应先校验路径位于预期 worktree 根目录内，再显式调用清理逻辑移除 worktree（默认保留 `agent-task/*` 分支）。
+- 第三方兼容端点费用边界：若 Claude CLI 路由至第三方 Anthropic 兼容端点（如 DeepSeek 兼容模型），stderr 可能出现 `unrecognized_model` 且不输出精确 USD 账单，`--max-budget-usd` 不可替代服务端限额；应以 `--timeout-ms`、`maxAttempts` 与服务商控制台账单/配额作为主要费用防线。
+- 运行建议与后端边界：当前仅建议以 `--once` 模式做人工触发的受控试运行与人工合并准备，**暂不建议开启常驻 daemon 自动派单**；且默认 Reviewer 与 Executor 共享同一 Claude CLI / 模型后端（仅通过独立 Agent 身份与 `--tools ""` 隔离），尚未接入异构模型/供应商 Reviewer。
+- 模拟与真实试运行分离：`node --test` 与 `node scripts/accept-phase3-claude.mjs --mode mock` 为零费用模拟覆盖；`--mode live --confirm-paid-call` 及小范围真实代码试运行须在可丢弃非生产仓库和临时库中执行，绝不触碰生产库或生产仓库。
 - 未配置 `--repo` 时不会擅自对任何目录建 worktree；任务若引用白名单外仓库直接标记 `failed`。
 - 合并、推送与删除 `agent-task/*` 分支保留为人工操作。
 
