@@ -1,10 +1,14 @@
 import { z } from 'zod';
 import { MEMORY_CATEGORIES, MEMORY_KINDS, MEMORY_VISIBILITIES } from './store.js';
+import { MESSAGE_KINDS, TASK_STATUSES } from './collab.js';
 
 const kindSchema = z.enum(MEMORY_KINDS);
 const categorySchema = z.enum(MEMORY_CATEGORIES);
 const visibilitySchema = z.enum(MEMORY_VISIBILITIES);
+const taskStatusSchema = z.enum(TASK_STATUSES);
+const messageKindSchema = z.enum(MESSAGE_KINDS);
 const idSchema = z.string().min(1).max(200);
+const handoffSchema = z.record(z.string(), z.unknown());
 
 function textResult(value) {
   return { content: [{ type: 'text', text: JSON.stringify(value) }] };
@@ -15,9 +19,20 @@ function errorResult(error) {
   if (error?.code === 'VERSION_CONFLICT') {
     Object.assign(payload.error, {
       memoryId: error.memoryId,
+      taskId: error.taskId,
       expectedVersion: error.expectedVersion,
       currentVersion: error.currentVersion,
       current: error.current,
+    });
+  } else if (error?.code === 'TASK_ALREADY_CLAIMED' || error?.code === 'TASK_NOT_CLAIMABLE') {
+    Object.assign(payload.error, {
+      taskId: error.taskId,
+      current: error.current,
+    });
+  } else if (error?.code === 'TASK_BLOCKED_BY_DEPS') {
+    Object.assign(payload.error, {
+      taskId: error.taskId,
+      unmetDependencies: error.unmetDependencies,
     });
   }
   return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }] };
@@ -336,5 +351,183 @@ export function registerHubTools(server, hub) {
     z.object({}),
     readAnnotations('Check shared memory hub health'),
     () => textResult(hub.health()),
+  );
+
+  // --- Multi-agent collaboration tools (schema v4) ---
+
+  register(
+    'create_task',
+    'Create a shared task',
+    'Create a collaborative task on the shared task board. Supports dependencies (dependsOn), priority (1-5), optional initial assignee, visibility (global/private/restricted), related memories, and structured handoff metadata.',
+    z.object({
+      title: z.string().min(1).max(200),
+      description: z.string().max(20_000).optional(),
+      scope: z.string().max(120).optional().describe('"global" or "project:<name>".'),
+      priority: z.number().int().min(1).max(5).optional(),
+      assigneeAgentId: z.string().max(80).optional().describe('Optional target agent id; omit to leave open for any agent to claim.'),
+      dependsOn: z.array(idSchema).max(50).optional().describe('Task ids that must be done before this task can be claimed.'),
+      relatedMemoryIds: z.array(idSchema).max(100).optional(),
+      visibility: visibilitySchema.optional(),
+      allowedAgents: z.array(z.string().max(80)).max(100).optional(),
+      handoff: handoffSchema.optional(),
+    }),
+    writeAnnotations('Create a shared task'),
+    (args) => textResult({ task: hub.createTask(args) }),
+  );
+
+  register(
+    'list_tasks',
+    'List shared tasks',
+    'List visible collaborative tasks on the shared board, ordered by priority and recency. Set onlyMine=true for tasks assigned to you, or onlyClaimable=true for ready open/expired-lease tasks.',
+    z.object({
+      status: taskStatusSchema.optional(),
+      scope: z.string().max(120).optional(),
+      assigneeAgentId: z.string().max(80).optional(),
+      onlyMine: z.boolean().optional(),
+      onlyClaimable: z.boolean().optional(),
+      includeDone: z.boolean().optional(),
+      limit: z.number().int().min(1).max(100).default(25),
+      offset: z.number().int().min(0).default(0),
+    }),
+    readAnnotations('List shared tasks'),
+    (args) => {
+      const tasks = hub.listTasks(args);
+      return textResult({ count: tasks.length, tasks });
+    },
+  );
+
+  register(
+    'get_task',
+    'Get one shared task',
+    'Fetch full details of a collaborative task by id, including handoff payload, lease expiry, unmet dependencies and message count.',
+    z.object({ id: idSchema }),
+    readAnnotations('Get one shared task'),
+    (args) => {
+      const task = hub.getTask(args.id);
+      if (!task) return errorResult(Object.assign(new Error(`Task not found: ${args.id}`), { code: 'NOT_FOUND' }));
+      return textResult({ task });
+    },
+  );
+
+  register(
+    'claim_task',
+    'Atomically claim or renew a task lease',
+    'Atomically claim an open task, renew your own lease, or take over a task whose lease has expired. Fails with TASK_ALREADY_CLAIMED if another agent holds an active lease, or TASK_BLOCKED_BY_DEPS if prerequisites are unfinished.',
+    z.object({
+      id: idSchema,
+      leaseSeconds: z.number().int().min(10).max(86_400).optional().describe('Lease duration in seconds (default 1800).'),
+      expectedVersion: z.number().int().min(1).optional(),
+    }),
+    writeAnnotations('Claim a shared task'),
+    (args) => textResult(hub.claimTask(args.id, args)),
+  );
+
+  register(
+    'update_task',
+    'Update a shared task (optimistic lock)',
+    'Update task fields (status, progress description, handoff packet, dependencies, assignee, priority). expectedVersion is mandatory; on VERSION_CONFLICT inspect current and retry.',
+    z.object({
+      id: idSchema,
+      expectedVersion: z.number().int().min(1),
+      title: z.string().min(1).max(200).optional(),
+      description: z.string().max(20_000).optional(),
+      scope: z.string().max(120).optional(),
+      status: taskStatusSchema.optional(),
+      priority: z.number().int().min(1).max(5).optional(),
+      assigneeAgentId: z.string().max(80).nullable().optional(),
+      dependsOn: z.array(idSchema).max(50).optional(),
+      relatedMemoryIds: z.array(idSchema).max(100).optional(),
+      resultSummary: z.string().max(20_000).nullable().optional(),
+      resultMemoryIds: z.array(idSchema).max(100).optional(),
+      handoff: handoffSchema.nullable().optional(),
+      visibility: visibilitySchema.optional(),
+      allowedAgents: z.array(z.string().max(80)).max(100).optional(),
+      leaseSeconds: z.number().int().min(10).max(86_400).optional(),
+    }),
+    writeAnnotations('Update a shared task'),
+    (args) => {
+      const { id, expectedVersion, ...patch } = args;
+      return textResult({ task: hub.updateTask(id, patch, expectedVersion) });
+    },
+  );
+
+  register(
+    'release_task',
+    'Release a claimed task back to open',
+    'Release a task you hold back to open so another agent can claim it (optionally setting nextAssignee). Requires expectedVersion.',
+    z.object({
+      id: idSchema,
+      expectedVersion: z.number().int().min(1),
+      nextAssignee: z.string().max(80).nullable().optional(),
+    }),
+    writeAnnotations('Release a shared task'),
+    (args) => textResult({ task: hub.releaseTask(args.id, args) }),
+  );
+
+  register(
+    'complete_task',
+    'Complete a task or submit it for review',
+    'Mark a task done (or review when submitForReview=true) with resultSummary, resultMemoryIds and handoff metadata. When handoffToAgent is provided, automatically sends a structured handoff/review message to that agent.',
+    z.object({
+      id: idSchema,
+      expectedVersion: z.number().int().min(1),
+      resultSummary: z.string().max(20_000).optional(),
+      resultMemoryIds: z.array(idSchema).max(100).optional(),
+      handoff: handoffSchema.optional(),
+      submitForReview: z.boolean().optional(),
+      handoffToAgent: z.string().max(80).optional().describe('Optional agent id to receive an automatic handoff/review inbox message.'),
+      handoffNote: z.string().max(20_000).optional(),
+    }),
+    writeAnnotations('Complete a shared task'),
+    (args) => textResult(hub.completeTask(args.id, args, args.expectedVersion)),
+  );
+
+  register(
+    'send_message',
+    'Send an async message or handoff to another agent',
+    'Send a direct message to a specific active agent (toAgentId) or broadcast to all same-owner agents (omit toAgentId). Never include secrets, tokens or raw logs.',
+    z.object({
+      toAgentId: z.string().max(80).nullable().optional().describe('Recipient agent id; omit or null for broadcast.'),
+      taskId: idSchema.optional(),
+      kind: messageKindSchema.optional().describe('handoff, question, blocker, review, or info (default info).'),
+      subject: z.string().max(200).optional(),
+      body: z.string().min(1).max(20_000),
+      payload: handoffSchema.optional(),
+    }),
+    writeAnnotations('Send an agent message'),
+    (args) => textResult({ message: hub.sendMessage(args) }),
+  );
+
+  register(
+    'get_inbox',
+    'Read async messages addressed to this agent',
+    'Read direct messages and broadcasts visible to the current authenticated agent. Set unreadOnly=true to fetch only unacknowledged items.',
+    z.object({
+      unreadOnly: z.boolean().optional(),
+      kind: messageKindSchema.optional(),
+      taskId: idSchema.optional(),
+      includeSent: z.boolean().optional(),
+      limit: z.number().int().min(1).max(100).default(20),
+    }),
+    readAnnotations('Read agent inbox'),
+    (args) => {
+      const messages = hub.getInbox(args);
+      return textResult({ count: messages.length, messages });
+    },
+  );
+
+  register(
+    'ack_message',
+    'Mark one or more inbox messages as read',
+    'Acknowledge one or more visible inbox messages for the current agent so they stop appearing as unread.',
+    z.object({
+      messageId: idSchema.optional(),
+      messageIds: z.array(idSchema).max(100).optional(),
+    }),
+    writeAnnotations('Acknowledge inbox messages'),
+    (args) => {
+      const ids = [...(args.messageIds ?? []), ...(args.messageId ? [args.messageId] : [])];
+      return textResult(hub.ackMessage(ids));
+    },
   );
 }

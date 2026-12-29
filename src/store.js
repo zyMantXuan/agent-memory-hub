@@ -499,6 +499,47 @@ export class AgentMemory {
           updated_at TEXT NOT NULL,
           PRIMARY KEY (memory_uid, model_id)
         );
+        CREATE TABLE IF NOT EXISTS tasks (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          owner_agent_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          scope TEXT NOT NULL DEFAULT 'global',
+          status TEXT NOT NULL DEFAULT 'open',
+          priority INTEGER NOT NULL DEFAULT 3,
+          assignee_agent_id TEXT,
+          visibility TEXT NOT NULL DEFAULT 'global',
+          allowed_agents TEXT NOT NULL DEFAULT '[]',
+          depends_on TEXT NOT NULL DEFAULT '[]',
+          related_memory_ids TEXT NOT NULL DEFAULT '[]',
+          result_summary TEXT,
+          result_memory_ids TEXT NOT NULL DEFAULT '[]',
+          handoff TEXT,
+          lease_expires_at TEXT,
+          version INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks(owner_id, status, priority DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(owner_id, assignee_agent_id, status);
+        CREATE INDEX IF NOT EXISTS idx_tasks_scope ON tasks(owner_id, scope);
+        CREATE TABLE IF NOT EXISTS agent_messages (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL DEFAULT 'local-user',
+          from_agent_id TEXT NOT NULL,
+          to_agent_id TEXT,
+          task_id TEXT,
+          kind TEXT NOT NULL DEFAULT 'info',
+          subject TEXT NOT NULL DEFAULT '',
+          body TEXT NOT NULL,
+          payload TEXT,
+          read_by TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_owner_to ON agent_messages(owner_id, to_agent_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_messages_task ON agent_messages(owner_id, task_id, created_at DESC);
       `);
 
       const columns = new Set(
@@ -613,6 +654,9 @@ export class AgentMemory {
           if (nextSnapshot !== row.snapshot) updateSnapshot.run(nextSnapshot, row.id);
         }
         this.db.exec('PRAGMA user_version = 3');
+      }
+      if (priorVersion < 4) {
+        this.db.exec('PRAGMA user_version = 4');
       }
     });
   }
@@ -1246,6 +1290,12 @@ export class AgentMemory {
     const auditEntries = count('SELECT COUNT(*) AS count FROM audit_log WHERE owner_id = ?', ownerId);
     const agents = count('SELECT COUNT(*) AS count FROM agents WHERE owner_id = ?', ownerId);
     const latestEventSeq = Number(this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE owner_id = ?').get(ownerId).seq);
+    const totalTasks = count('SELECT COUNT(*) AS count FROM tasks WHERE owner_id = ?', ownerId);
+    const openTasks = count(
+      "SELECT COUNT(*) AS count FROM tasks WHERE owner_id = ? AND status IN ('open','claimed','in_progress','blocked','review')",
+      ownerId,
+    );
+    const totalMessages = count('SELECT COUNT(*) AS count FROM agent_messages WHERE owner_id = ?', ownerId);
     return {
       dbPath: this.dbPath,
       dbSizeBytes,
@@ -1258,12 +1308,14 @@ export class AgentMemory {
       visibilities,
       scopes,
       lastUpdatedAt: last?.lastUpdatedAt ?? null,
-      schemaVersion: 3,
+      schemaVersion: 4,
       ownerId,
       historyEntries,
       auditEntries,
       agents,
       latestEventSeq,
+      tasks: { total: totalTasks, active: openTasks },
+      messages: { total: totalMessages },
     };
   }
 

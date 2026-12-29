@@ -9,7 +9,7 @@ import { resolveDbPath } from './paths.js';
 import { AgentMemory, MEMORY_KINDS } from './store.js';
 
 export const SERVER_NAME = 'agent-memory';
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.4.0';
 
 const kindSchema = z.enum(MEMORY_KINDS);
 

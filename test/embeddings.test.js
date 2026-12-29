@@ -293,7 +293,7 @@ test('concurrent optimistic lock conflict and SQLite backup/restore verification
           const rec = restored.getMemory(created.id);
           assert.equal(rec.version, 2);
           assert.equal(rec.content, 'v2 from A');
-          assert.equal(restored.stats().schemaVersion, 3);
+          assert.equal(restored.stats().schemaVersion, 4);
         } finally {
           restored.close();
         }

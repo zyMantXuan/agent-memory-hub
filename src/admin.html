@@ -52,7 +52,7 @@
 </head>
 <body>
   <header>
-    <div><h1>Agent Memory Hub</h1><small>本地多 Agent 共享记忆 · Codex 管理面板</small></div>
+    <div><h1>Agent Memory Hub</h1><small>本地多 Agent 共享记忆与协作中枢 · 管理面板</small></div>
     <div class="row"><span id="servicePill" class="pill off">未连接</span><button id="refreshBtn" type="button" hidden>刷新</button><button id="logoutBtn" type="button" hidden>退出</button></div>
   </header>
   <main>
@@ -73,6 +73,7 @@
         <div class="card"><div class="label">活跃 / 已归档</div><div class="value" id="mActive">–</div><div class="hint">正常检索只返回活跃记忆</div></div>
         <div class="card"><div class="label">版本历史 / 审计</div><div class="value" id="mHistory">–</div><div class="hint" id="mHistoryHint"></div></div>
         <div class="card"><div class="label">同步事件序号</div><div class="value" id="mSeq">–</div><div class="hint">增量同步游标（events.seq）</div></div>
+        <div class="card"><div class="label">协作任务（活跃 / 完成）</div><div class="value" id="mTasks">–</div><div class="hint" id="mTasksHint">共享任务板与异步交接信箱</div></div>
         <div class="card"><div class="label">Schema 版本</div><div class="value" id="mSchema">–</div><div class="hint" id="mUpdated"></div></div>
       </div>
 
@@ -86,6 +87,16 @@
           <div id="agentsBox"></div>
         </section>
       </div>
+
+      <section class="panel">
+        <h2>多 Agent 协作任务看板<small>仅展示管理员有权查看的可见任务；不绕过其他 Agent 的 private 任务</small></h2>
+        <div id="tasksBox"></div>
+      </section>
+
+      <section class="panel">
+        <h2>广播协作消息<small>最近 15 条广播（点对点私信严格隔离，不在面板暴露正文）</small></h2>
+        <div id="broadcastsBox"></div>
+      </section>
 
       <section class="panel">
         <h2>分类与可见性统计<small>global / private / restricted</small></h2>
@@ -119,7 +130,7 @@
         <h2>最近审计明细<small>最多 60 条</small></h2>
         <div id="auditBox"></div>
       </section>
-      <div class="notice">当前部署定位为<strong>本地 Codex</strong>：Codex 通过 stdio MCP 访问本机共享库。ChatGPT 网页版连接器不在本次范围；本面板不会显示为已连接 ChatGPT Web。检索目前为 FTS5/BM25 词法检索，未启用 embedding 语义检索。</div>
+      <div class="notice">当前部署定位为<strong>本地多 Agent 共享记忆与协作中枢</strong>：Codex、Claude、Antigravity、DeepSeek Harness 通过认证 stdio MCP 共享记忆、任务看板（原子抢单 + 租约）与异步 Handoff 信箱。ChatGPT 网页版连接器不在本次范围。默认检索为 FTS5/BM25 词法检索，可选启用本地 fastembed 混合检索。</div>
       <footer>API 根地址：<code id="apiBase"></code> · 只监听 127.0.0.1 · 所有管理数据请求需要 Bearer token。token 轮换/撤销、权限变更建议通过管理员 API 操作。</footer>
     </div>
   </main>
@@ -146,6 +157,9 @@
       $('mHistory').textContent = (s.historyEntries ?? '–') + ' / ' + (s.auditEntries ?? '–');
       $('mHistoryHint').textContent = '版本快照 / 审计日志条数';
       $('mSeq').textContent = s.latestEventSeq ?? '–';
+      const collab = data.collab || {};
+      $('mTasks').textContent = (collab.activeTaskCount ?? 0) + ' / ' + (collab.doneTaskCount ?? 0);
+      $('mTasksHint').textContent = '协作消息总数 ' + (collab.messageTotal ?? 0);
       $('mSchema').textContent = s.schemaVersion ?? '–';
       $('mUpdated').textContent = '最后更新 ' + fmtTime(s.lastUpdatedAt);
       $('apiBase').textContent = window.location.origin + '/api';
@@ -163,6 +177,23 @@
       $('agentsBox').innerHTML = table(['Agent','Kind','权限','在线','最近活动','Active tokens'], agents.map((a) =>
         '<tr><td><strong>' + esc(a.name) + '</strong><div class="muted mono">' + esc(a.id) + '</div></td><td>' + esc(a.kind || '—') + '</td><td><div class="chips">' + (a.permissions || []).map((p) => '<span class="chip">' + esc(p) + '</span>').join('') + '</div></td><td>' + (a.online ? '<span class="pill good">在线</span>' : '<span class="pill off">离线</span>') + '</td><td class="mono">' + fmtTime(a.lastSeenAt) + '</td><td>' + esc(a.activeTokenCount ?? 0) + '</td></tr>'
       ));
+      const activeTasks = collab.activeTasks || [];
+      $('tasksBox').innerHTML = table(
+        ['状态','优先级','任务','Scope','认领 / 归属','租约 / 版本'],
+        activeTasks.map((t) => {
+          const pillCls = t.status === 'blocked' ? 'bad' : (t.status === 'claimed' || t.status === 'in_progress' ? 'good' : '');
+          const lease = t.leaseExpiresAt ? (t.leaseExpired ? '已过期' : fmtTime(t.leaseExpiresAt)) : '—';
+          const deps = (t.unmetDependencies || []).length ? '<div class="muted">等待依赖: ' + t.unmetDependencies.length + '</div>' : '';
+          return '<tr><td><span class="pill ' + pillCls + '">' + esc(t.status) + '</span></td><td>P' + esc(t.priority) + '</td><td><strong>' + esc(t.title) + '</strong><div class="muted mono">' + esc(t.id) + '</div>' + deps + '</td><td class="mono">' + esc(t.scope) + '</td><td class="mono">' + esc(t.assigneeAgentId || '未认领') + ' / ' + esc(t.ownerAgentId) + '</td><td class="mono">' + esc(lease) + ' · v' + esc(t.version) + '</td></tr>';
+        }),
+        '暂无活跃协作任务',
+      );
+      const broadcasts = collab.broadcastMessages || [];
+      $('broadcastsBox').innerHTML = table(
+        ['时间','发送方','类型','主题 / 摘要','关联任务'],
+        broadcasts.map((m) => '<tr><td class="mono">' + fmtTime(m.createdAt) + '</td><td class="mono">' + esc(m.fromAgentId) + '</td><td><span class="chip">' + esc(m.kind) + '</span></td><td><strong>' + esc(m.subject || '（无主题）') + '</strong><div class="muted">' + esc((m.body || '').slice(0, 140)) + '</div></td><td class="mono">' + esc(m.taskId || '—') + '</td></tr>'),
+        '暂无广播消息',
+      );
       const categories = s.categories || {};
       $('categoriesBox').innerHTML = Object.entries(categories).map(([name, count]) => '<div class="cat"><span>' + esc(name) + '</span><strong>' + esc(count) + '</strong></div>').join('');
       const visibilities = s.visibilities || {};
@@ -175,7 +206,7 @@
       const errors = data.recentErrors || [];
       $('errorsBox').innerHTML = errors.length ? table(['时间','Agent','操作','结果'], errors.map((e) => '<tr><td class="mono">' + fmtTime(e.createdAt) + '</td><td>' + esc(e.actor || '—') + '</td><td>' + esc(e.action) + '</td><td><span class="pill bad">' + esc(e.outcome) + '</span></td></tr>')) : '<div class="empty">暂无错误或被拒绝操作</div>';
       const events = data.sync?.events || [];
-      $('eventsBox').innerHTML = table(['Seq','时间','类型','对象','版本'], events.slice().reverse().map((ev) => '<tr><td class="mono">' + esc(ev.seq) + '</td><td class="mono">' + fmtTime(ev.createdAt) + '</td><td>' + esc(ev.type) + '</td><td class="mono">' + esc(ev.memoryId || '—') + '</td><td>' + esc(ev.version ?? '—') + '</td></tr>'), '暂无事件');
+      $('eventsBox').innerHTML = table(['Seq','时间','类型','Actor','对象','版本'], events.slice().reverse().map((ev) => '<tr><td class="mono">' + esc(ev.seq) + '</td><td class="mono">' + fmtTime(ev.createdAt) + '</td><td>' + esc(ev.type) + '</td><td class="mono">' + esc(ev.actor || '—') + '</td><td class="mono">' + esc(ev.memoryId || '—') + '</td><td>' + esc(ev.version ?? '—') + '</td></tr>'), '暂无事件');
       $('auditBox').innerHTML = table(['时间','Agent','操作','对象','结果'], auditRows(data.recentAudit || []));
       $('errorBanner').style.display = 'none';
       setStatus('已连接 · 管理员', 'good');

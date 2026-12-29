@@ -10,7 +10,11 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = Number(process.env.AGENT_MEMORY_RATE_LIMIT ?? 120);
 const READ_ACTIONS = new Set(['search', 'get', 'list', 'history', 'related', 'stats']);
-const WRITE_ACTIONS = new Set(['create', 'update', 'append', 'archive', 'delete', 'restore']);
+const WRITE_ACTIONS = new Set([
+  'create', 'update', 'append', 'archive', 'delete', 'restore',
+  'task.create', 'task.claim', 'task.update', 'task.release', 'task.complete', 'task.submit_review',
+  'message.send', 'message.ack',
+]);
 
 function nowIso() {
   return new Date().toISOString();
@@ -37,6 +41,9 @@ function sendError(res, error) {
     code === 'FORBIDDEN' ? 403 :
     code === 'NOT_FOUND' ? 404 :
     code === 'VERSION_CONFLICT' ? 409 :
+    code === 'TASK_ALREADY_CLAIMED' ? 409 :
+    code === 'TASK_BLOCKED_BY_DEPS' ? 409 :
+    code === 'TASK_NOT_CLAIMABLE' ? 409 :
     code === 'VERSION_REQUIRED' ? 400 :
     code === 'RATE_LIMITED' ? 429 :
     code === 'AUTH_REQUIRED' ? 401 :
@@ -45,9 +52,20 @@ function sendError(res, error) {
   if (code === 'VERSION_CONFLICT') {
     Object.assign(payload.error, {
       memoryId: error.memoryId,
+      taskId: error.taskId,
       expectedVersion: error.expectedVersion,
       currentVersion: error.currentVersion,
       current: error.current,
+    });
+  } else if (code === 'TASK_ALREADY_CLAIMED' || code === 'TASK_NOT_CLAIMABLE') {
+    Object.assign(payload.error, {
+      taskId: error.taskId,
+      current: error.current,
+    });
+  } else if (code === 'TASK_BLOCKED_BY_DEPS') {
+    Object.assign(payload.error, {
+      taskId: error.taskId,
+      unmetDependencies: error.unmetDependencies,
     });
   }
   sendJson(res, status, payload);
@@ -116,6 +134,7 @@ function dashboard(hub) {
   const audit = hub.store.auditLog({ limit: 200 });
   const recentEvents = hub.store.eventsSince(Math.max(0, stats.latestEventSeq - 30), { limit: 50 });
   const codex = agents.find((agent) => agent.id === 'codex') ?? null;
+  const collab = hub.collabSummary();
   return {
     generatedAt: nowIso(),
     service: {
@@ -128,6 +147,7 @@ function dashboard(hub) {
     stats,
     agents,
     codex,
+    collab,
     openaiClient: {
       localClient: 'codex',
       connected: Boolean(codex?.online),
@@ -368,6 +388,87 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
         ));
         return;
       }
+
+      // --- Multi-agent collaboration endpoints (schema v4) ---
+      if (pathname === '/api/tasks' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({
+          tasks: hub.listTasks({
+            status: query.get('status') ?? undefined,
+            scope: query.get('scope') ?? undefined,
+            assigneeAgentId: query.get('assigneeAgentId') ?? undefined,
+            onlyMine: parseBool(query.get('onlyMine')),
+            onlyClaimable: parseBool(query.get('onlyClaimable')),
+            includeDone: parseBool(query.get('includeDone')),
+            limit: parseInteger(query.get('limit')),
+            offset: parseInteger(query.get('offset')),
+          }),
+        }));
+        return;
+      }
+      if (pathname === '/api/tasks' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ task: hub.createTask(body) }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/claim$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.claimTask(decodeURIComponent(match[1]), body));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/release$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ task: hub.releaseTask(decodeURIComponent(match[1]), body) }));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/complete$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => hub.completeTask(decodeURIComponent(match[1]), body, body.expectedVersion));
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          const task = hub.getTask(decodeURIComponent(match[1]));
+          if (!task) throw Object.assign(new Error(`Task not found: ${match[1]}`), { code: 'NOT_FOUND' });
+          return { task };
+        });
+        return;
+      }
+      if (match && method === 'PATCH') {
+        const body = await readJson(req);
+        const { expectedVersion, ...patch } = body;
+        await withAuth(req, res, (hub) => ({
+          task: hub.updateTask(decodeURIComponent(match[1]), patch, expectedVersion),
+        }));
+        return;
+      }
+      if (pathname === '/api/inbox' && method === 'GET') {
+        await withAuth(req, res, (hub) => ({
+          messages: hub.getInbox({
+            unreadOnly: parseBool(query.get('unreadOnly')),
+            kind: query.get('kind') ?? undefined,
+            taskId: query.get('taskId') ?? undefined,
+            includeSent: parseBool(query.get('includeSent')),
+            limit: parseInteger(query.get('limit')),
+          }),
+        }));
+        return;
+      }
+      if (pathname === '/api/messages' && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub) => ({ message: hub.sendMessage(body) }));
+        return;
+      }
+      if (pathname === '/api/messages/ack' && method === 'POST') {
+        const body = await readJson(req);
+        const ids = [...(Array.isArray(body.messageIds) ? body.messageIds : []), ...(body.messageId ? [body.messageId] : [])];
+        await withAuth(req, res, (hub) => hub.ackMessage(ids));
+        return;
+      }
+
       sendJson(res, 404, { error: { code: 'NOT_FOUND', message: 'No such Hub API route' } });
     } catch (error) {
       sendError(res, error);

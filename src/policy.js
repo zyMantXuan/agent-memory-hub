@@ -109,14 +109,17 @@ export class MemoryPolicy {
    * SQL predicate for search/list. The store only applies this opaque filter;
    * it does not know anything about users, visibility levels or tenants.
    */
-  readFilter(principal) {
+  readFilter(principal, alias = 'm') {
     if (!principal?.ownerId || !principal?.agentId) {
       throw new Error('Authenticated owner and agent are required');
     }
+    if (!/^[a-z_][a-z0-9_]*$/i.test(alias)) {
+      throw new Error(`Invalid SQL table alias: ${alias}`);
+    }
     return {
       sql:
-        "(m.owner_id = ? AND (m.visibility = 'global' OR m.owner_agent_id = ? " +
-        "OR (m.visibility = 'restricted' AND EXISTS (SELECT 1 FROM json_each(m.allowed_agents) WHERE value = ?))))",
+        `(${alias}.owner_id = ? AND (${alias}.visibility = 'global' OR ${alias}.owner_agent_id = ? ` +
+        `OR (${alias}.visibility = 'restricted' AND EXISTS (SELECT 1 FROM json_each(${alias}.allowed_agents) WHERE value = ?))))`,
       params: [principal.ownerId, principal.agentId, principal.agentId],
     };
   }

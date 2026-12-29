@@ -1,6 +1,6 @@
 # Shared Memory Hub v3 运维、API、安全与维护手册
 
-> 适用版本：`agent-memory` v0.3.0 / SQLite schema v3（2026-12-26）  
+> 适用版本：`agent-memory` v0.4.0 / SQLite schema v4（2026-12-29）  
 > 部署目标：**本地单用户（`local-user`）、多 Agent 身份隔离**。ChatGPT Web 远程 MCP / OAuth / HTTPS 不在本期范围。  
 > **安全铁律**：严禁把任何 Token、API Key、密码、私钥或验证码写入回复、记忆、文档、日志或代码仓库。
 
@@ -55,6 +55,16 @@ npm test
 | `get_memory_stats` | `read` | 读取统计信息与 schema 版本 |
 | `get_agent_info` | 已认证 | 查看当前身份与权限；仅 `admin` 可查询其他 `agentId` |
 | `health_check` | 已认证 | 健康检查、schema 版本与最新 event seq |
+| `create_task` | `create` | 创建共享任务（支持 `dependsOn`、`priority`、`visibility`、`handoff`） |
+| `list_tasks` | `read` | 列出可见任务（支持 `onlyMine`、`onlyClaimable`、`scope`、`status`） |
+| `get_task` | `read` | 读取任务详情、未完成依赖与关联消息数 |
+| `claim_task` | `update` | 原子抢单 / 续租 / 接管过期租约（冲突返回 `TASK_ALREADY_CLAIMED` 或 `TASK_BLOCKED_BY_DEPS`） |
+| `update_task` | `update` | 更新任务进度/状态/交接包；**必传 `expectedVersion`** |
+| `release_task` | `update` | 释放已认领任务回 `open`；**必传 `expectedVersion`** |
+| `complete_task` | `update` | 标记完成或提交评审；**必传 `expectedVersion`**；指定 `handoffToAgent` 自动发交接消息 |
+| `send_message` | `create` | 发点对点私信或全体广播（`handoff/question/blocker/review/info`） |
+| `get_inbox` | `read` | 查看当前 Agent 收件箱（支持 `unreadOnly`、`kind`、`taskId`） |
+| `ack_message` | `read` | 标记一条或多条收件箱消息为已读（广播消息按 Agent 独立记录） |
 
 ### 2.2 本地管理 HTTP API
 
@@ -84,6 +94,14 @@ npm test
 | `POST` | `/api/memories/:id/restore` | `update` | 恢复（需 `targetVersion` 与 `expectedVersion`） |
 | `GET` | `/api/memories/:id/history` | `read` | 版本历史 |
 | `GET` | `/api/memories/:id/related` | `read` | 相关记忆 |
+| `GET/POST` | `/api/tasks` | `read` / `create` | 列表 / 创建共享协作任务 |
+| `GET/PATCH` | `/api/tasks/:id` | `read` / `update` | 读取 / 乐观锁更新任务 |
+| `POST` | `/api/tasks/:id/claim` | `update` | 原子抢单 / 续租 / 接管过期租约 |
+| `POST` | `/api/tasks/:id/release` | `update` | 释放任务 |
+| `POST` | `/api/tasks/:id/complete` | `update` | 完成或提交评审（可选自动交接消息） |
+| `GET` | `/api/inbox` | `read` | 当前 Agent 收件箱 |
+| `POST` | `/api/messages` | `create` | 发送点对点或广播协作消息 |
+| `POST` | `/api/messages/ack` | `read` | 标记消息已读 |
 
 HTTP 错误码：`401`（未认证/token 无效或已撤销）、`403`（权限不足或不可见）、`404`（未找到）、`409`（`VERSION_CONFLICT`，返回当前记录）、`429`（限流）、`400`（参数错误/缺 `expectedVersion`）。
 
@@ -221,7 +239,8 @@ agent-memory/
     memory-recall-hook-claude.js        Claude Code/Desktop wrapper（hub + claude-code）
     memory-recall-hook-codex.js         Codex wrapper（hub + codex）
   src/
-    store.js                            SQLite schema v3、FTS5、版本/历史/审计/事件、embedding 表读写
+    store.js                            SQLite schema v4、FTS5、版本/历史/审计/事件、embedding 表读写
+    collab.js                           多 Agent 协作存储（tasks 原子抢单/租约/依赖、agent_messages 信箱）
     policy.js                           MemoryPolicy 统一权限与可见性过滤接口
     hub.js                              SharedMemoryHub 统一服务层（认证、策略、检索、embedding 管理）
     hub-tools.js                        新 MCP 工具面（15 个 Hub 工具）
@@ -235,6 +254,7 @@ agent-memory/
     cli.js                              CLI 实现
     paths.js                            默认数据库路径解析
   test/
+    collab.test.js                      多 Agent 协作（任务依赖、原子抢单、租约接管、私信隔离、MCP/HTTP/Hook）
     embeddings.test.js                  Embedding/模型切换/reindex/Hybrid 降级/隔离/并发冲突/备份恢复
     hub.test.js                         Hub 核心、乐观锁、历史、撤销、隔离
     hub-mcp.test.js                     认证 MCP 工具面测试

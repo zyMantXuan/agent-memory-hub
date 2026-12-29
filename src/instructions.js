@@ -11,13 +11,16 @@ export const MEMORY_INSTRUCTIONS = [
 ].join('\n');
 
 export const HUB_MCP_INSTRUCTIONS = [
-  'Shared agent memory is available through the authenticated Shared Memory Hub. Tools: search_memory, get_memory, list_memories, get_recent_memories, get_related_memories, create_memory, update_memory, append_memory, archive_memory, delete_memory, restore_memory, get_memory_history, get_memory_stats, get_agent_info, health_check.',
+  'Shared agent memory and multi-agent collaboration are available through the authenticated Shared Memory Hub.',
+  'Memory tools: search_memory, get_memory, list_memories, get_recent_memories, get_related_memories, create_memory, update_memory, append_memory, archive_memory, delete_memory, restore_memory, get_memory_history, get_memory_stats, get_agent_info, health_check.',
+  'Collaboration tools: create_task, list_tasks, get_task, claim_task, update_task, release_task, complete_task, send_message, get_inbox, ack_message.',
   '',
   'Use it automatically, without waiting to be asked:',
-  '- At the start of a non-trivial task, call search_memory with one or two short task queries. Search before asking the user to repeat context or rediscovering known facts. Retrieval is currently FTS5/BM25 lexical search; do not describe it as embedding-semantic.',
-  '- Apply recalled memories, but let the user’s current instruction win when it conflicts with an old memory.',
+  '- At the start of a non-trivial task, call search_memory with one or two short task queries, and check get_inbox(unreadOnly=true) / list_tasks(onlyMine=true) if collaborating with other agents. Default retrieval is FTS5/BM25 lexical search; semantic/hybrid is used only when configured and active.',
+  '- Apply recalled memories and handoffs, but let the user’s current instruction win when it conflicts with an old memory.',
+  '- When coordinating across agents: claim a task with claim_task before working on it (atomic lease prevents double work), update progress with expectedVersion, finish with complete_task (optionally handoffToAgent for automatic inbox handoff), and acknowledge processed inbox messages with ack_message.',
   '- Before finishing, use create_memory for small durable records: user preferences/facts, project conventions, reusable procedures and lessons. Set confirmed=true only when the user explicitly confirmed the fact. Never store passwords, API keys, tokens, private keys or large raw logs.',
-  '- To revise a memory, first get_memory, then update_memory (or append_memory) with the current version as expectedVersion. A VERSION_CONFLICT response includes the current record: inspect it and retry safely; never blindly overwrite.',
+  '- To revise a memory or task, read it first and send its current version as expectedVersion. On VERSION_CONFLICT inspect the returned current record and retry safely; never blindly overwrite.',
   '- Use category values: User_Profile, User_Preferences, Project_Memory, Agent_Memory, Task_Memory, Knowledge_Memory, Decision_Memory, Workflow_Memory. Use scope "global", "project:<name>" or "agent:<name>".',
   '- Your writer identity and permissions come from the authenticated agent token. You cannot spoof another agent. Do not attempt administrative operations without permission.',
   '- Use archive_memory instead of delete_memory unless the record truly must be permanently removed. Deletion requires admin-granted permission. Use get_memory_history/restore_memory to recover a mistaken edit.',

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { CollaborationStore } from './collab.js';
 import { resolveDbPath } from './paths.js';
 import { DEFAULT_OWNER_ID, MemoryPolicy } from './policy.js';
 import { AgentMemory } from './store.js';
@@ -20,24 +21,28 @@ function snippet(text, maxLength) {
 }
 
 /**
- * Retrieve task-relevant shared memories and format them as compact context.
+ * Retrieve task-relevant shared memories and (for Hub agents) pending unread
+ * handoff messages and active tasks, formatting them as compact context.
  * Searches `global` plus the cwd-derived `project:<name>` scope.
  */
 export function buildRecallContext(options = {}) {
   const query = String(options.query ?? '').trim();
-  if (!query) return { text: '', memories: [] };
+  if (!query) return { text: '', memories: [], unreadMessages: [], activeTasks: [] };
 
   const maxResults = options.maxResults ?? 4;
   const perScopeLimit = options.perScopeLimit ?? 4;
   const maxContentLength = options.maxContentLength ?? 1000;
+  const maxCollabMessages = options.maxCollabMessages ?? 3;
+  const maxCollabTasks = options.maxCollabTasks ?? 4;
   const ownerId = options.ownerId ?? process.env.AGENT_MEMORY_OWNER_ID ?? DEFAULT_OWNER_ID;
   const recallAgentId = options.recallAgentId ?? 'auto-recall';
-  const policy = new MemoryPolicy();
-  const policyFilter = policy.readFilter({
+  const principal = {
     ownerId,
     agentId: recallAgentId,
     permissions: new Set(['read', 'search']),
-  });
+  };
+  const policy = new MemoryPolicy();
+  const policyFilter = policy.readFilter(principal, 'm');
   const store = new AgentMemory({
     dbPath: resolveDbPath(options.dbPath),
     agent: 'auto-recall',
@@ -65,24 +70,100 @@ export function buildRecallContext(options = {}) {
     const memories = [...merged.values()]
       .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
       .slice(0, maxResults);
-    if (memories.length === 0) return { text: '', memories: [] };
 
-    const lines = [
-      '[Shared agent memory — automatically retrieved]',
-      'The following records from the local shared memory store may be relevant. Use them if helpful; the user’s latest instruction takes precedence if they conflict.',
-    ];
-    memories.forEach((memory, index) => {
+    let unreadMessages = [];
+    let activeTasks = [];
+    const includeCollab = options.toolset === 'hub' && recallAgentId !== 'auto-recall' && options.includeCollab !== false;
+    if (includeCollab) {
+      const collab = new CollaborationStore(store);
+      unreadMessages = collab.getInbox(recallAgentId, {
+        unreadOnly: true,
+        limit: maxCollabMessages,
+      });
+      const taskFilter = policy.readFilter(principal, 't');
+      const taskMap = new Map();
+      const mine = collab.listTasks({
+        assigneeAgentId: recallAgentId,
+        includeDone: false,
+        limit: maxCollabTasks,
+        viewerAgentId: recallAgentId,
+        policyFilter: taskFilter,
+      });
+      for (const task of mine) taskMap.set(task.id, task);
+      if (projectScope && taskMap.size < maxCollabTasks) {
+        const claimable = collab.listTasks({
+          scope: projectScope,
+          onlyClaimable: true,
+          includeDone: false,
+          limit: maxCollabTasks - taskMap.size,
+          viewerAgentId: recallAgentId,
+          policyFilter: taskFilter,
+        });
+        for (const task of claimable) {
+          if (!taskMap.has(task.id)) taskMap.set(task.id, task);
+        }
+      }
+      activeTasks = [...taskMap.values()].slice(0, maxCollabTasks);
+    }
+
+    if (memories.length === 0 && unreadMessages.length === 0 && activeTasks.length === 0) {
+      return { text: '', memories: [], unreadMessages: [], activeTasks: [] };
+    }
+
+    const sections = [];
+
+    if (memories.length > 0) {
+      const lines = [
+        '[Shared agent memory — automatically retrieved]',
+        'The following records from the local shared memory store may be relevant. Use them if helpful; the user’s latest instruction takes precedence if they conflict.',
+      ];
+      memories.forEach((memory, index) => {
+        lines.push(
+          `${index + 1}. [${memory.kind}] ${memory.title} (id: ${memory.id}; scope: ${memory.scope}; importance: ${memory.importance})`,
+        );
+        lines.push(`   ${snippet(memory.content, maxContentLength)}`);
+      });
       lines.push(
-        `${index + 1}. [${memory.kind}] ${memory.title} (id: ${memory.id}; scope: ${memory.scope}; importance: ${memory.importance})`,
+        options.toolset === 'hub'
+          ? 'If you need the full text, use get_memory. Before finishing, save durable new knowledge for other agents with create_memory; use confirmed=true only when the user explicitly confirmed the fact. Never store passwords, keys, tokens, or large raw logs.'
+          : 'If you need the full text, use memory_get. Before finishing, save durable new knowledge for other agents with memory_remember; never store passwords, keys, tokens, or large raw logs.',
       );
-      lines.push(`   ${snippet(memory.content, maxContentLength)}`);
-    });
-    lines.push(
-      options.toolset === 'hub'
-        ? 'If you need the full text, use get_memory. Before finishing, save durable new knowledge for other agents with create_memory; use confirmed=true only when the user explicitly confirmed the fact. Never store passwords, keys, tokens, or large raw logs.'
-        : 'If you need the full text, use memory_get. Before finishing, save durable new knowledge for other agents with memory_remember; never store passwords, keys, tokens, or large raw logs.',
-    );
-    return { text: lines.join('\n'), memories };
+      sections.push(lines.join('\n'));
+    }
+
+    if (unreadMessages.length > 0 || activeTasks.length > 0) {
+      const lines = [
+        `[Multi-agent collaboration — pending items for ${recallAgentId}]`,
+      ];
+      if (unreadMessages.length > 0) {
+        lines.push(`Unread inbox messages (${unreadMessages.length}):`);
+        unreadMessages.forEach((msg, index) => {
+          const target = msg.broadcast ? 'broadcast' : `to ${msg.toAgentId}`;
+          const subjectPart = msg.subject ? ` ${msg.subject}` : '';
+          const taskPart = msg.taskId ? `; task: ${msg.taskId}` : '';
+          lines.push(
+            `${index + 1}. [${msg.kind}]${subjectPart} (id: ${msg.id}; from: ${msg.fromAgentId}; ${target}${taskPart})`,
+          );
+          lines.push(`   ${snippet(msg.body, 400)}`);
+        });
+      }
+      if (activeTasks.length > 0) {
+        lines.push(`Assigned / ready tasks (${activeTasks.length}):`);
+        activeTasks.forEach((task, index) => {
+          const assignee = task.assigneeAgentId ? `assignee: ${task.assigneeAgentId}` : 'unassigned';
+          lines.push(
+            `${index + 1}. [${task.status} · P${task.priority}] ${task.title} (id: ${task.id}; scope: ${task.scope}; ${assignee}; v${task.version})`,
+          );
+          if (task.description) lines.push(`   ${snippet(task.description, 300)}`);
+        });
+      }
+      lines.push(
+        'Use get_inbox / ack_message to handle messages, and claim_task / update_task / complete_task to coordinate work.',
+      );
+      sections.push(lines.join('\n'));
+    }
+
+    return { text: sections.join('\n\n'), memories, unreadMessages, activeTasks };
   } finally {
     store.close();
   }

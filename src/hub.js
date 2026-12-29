@@ -8,6 +8,7 @@ import {
 } from './store.js';
 import { DEFAULT_OWNER_ID, MemoryPolicy } from './policy.js';
 import { cosineSimilarity, embeddingModelId, mergeHybridResults } from './embeddings.js';
+import { CollaborationStore, taskResourceForRow } from './collab.js';
 
 const CATEGORY_DEFAULT_KIND = Object.freeze({
   User_Profile: 'fact',
@@ -103,6 +104,7 @@ export class SharedMemoryHub {
       scope: options.scope ?? process.env.AGENT_MEMORY_SCOPE ?? 'global',
       ownerId: this.ownerId,
     });
+    this.collab = new CollaborationStore(this.store);
     const token = options.token ?? null;
     if (token) {
       const auth = this.authenticateToken(token);
@@ -963,6 +965,208 @@ export class SharedMemoryHub {
       revokedAt: row.revoked_at,
       active: !row.revoked_at && (!row.expires_at || row.expires_at > nowIso()),
     }));
+  }
+
+  _validateActiveAgentId(value, field = 'agentId') {
+    if (value === undefined || value === null || String(value).trim() === '') return null;
+    const id = String(value).trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{0,79}$/.test(id)) {
+      throw badRequest(`Invalid ${field}: ${value}`);
+    }
+    const row = this.store.db
+      .prepare('SELECT id FROM agents WHERE id = ? AND owner_id = ? AND status = ?')
+      .get(id, this.ownerId, 'active');
+    if (!row) throw badRequest(`${field} references an unknown or inactive agent: ${id}`);
+    return id;
+  }
+
+  _requireTaskRaw(id) {
+    const raw = this.collab.getTaskRaw(id);
+    if (!raw) {
+      const error = new Error(`Task not found: ${id}`);
+      error.code = 'NOT_FOUND';
+      throw error;
+    }
+    return raw;
+  }
+
+  createTask(input = {}) {
+    const visibility = this._normalizeVisibilityInput(input.visibility);
+    const allowedAgents = visibility === 'restricted' ? this._validateAllowedAgents(input.allowedAgents) : [];
+    const assigneeAgentId = this._validateActiveAgentId(input.assigneeAgentId, 'assigneeAgentId');
+    this._authorize('create', {
+      ownerId: this.auth.ownerId,
+      ownerAgentId: this.auth.agentId,
+      visibility,
+      allowedAgents,
+    });
+    return this.collab.createTask(
+      {
+        ...input,
+        assigneeAgentId,
+        visibility,
+        allowedAgents,
+      },
+      { actor: this.auth.agentId },
+    );
+  }
+
+  getTask(id) {
+    const raw = this.collab.getTaskRaw(id);
+    if (!raw) return null;
+    this._authorize('read', taskResourceForRow(raw, this.ownerId));
+    return this.collab.getTask(id);
+  }
+
+  listTasks(args = {}) {
+    this._authorize('list');
+    const assigneeAgentId = args.onlyMine ? this.auth.agentId : args.assigneeAgentId;
+    return this.collab.listTasks({
+      status: args.status,
+      scope: args.scope,
+      assigneeAgentId,
+      onlyClaimable: Boolean(args.onlyClaimable),
+      includeDone: Boolean(args.includeDone),
+      limit: args.limit,
+      offset: args.offset,
+      viewerAgentId: this.auth.agentId,
+      policyFilter: this.policy.readFilter(this.auth, 't'),
+    });
+  }
+
+  claimTask(id, options = {}) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    return this.collab.claimTask(id, {
+      actor: this.auth.agentId,
+      leaseSeconds: options.leaseSeconds,
+      expectedVersion: options.expectedVersion,
+    });
+  }
+
+  updateTask(id, patch = {}, expectedVersion) {
+    const raw = this._requireTaskRaw(id);
+    const resource = taskResourceForRow(raw, this.ownerId);
+    this._authorize('update', resource);
+    const next = { ...patch };
+    if (next.assigneeAgentId !== undefined && next.assigneeAgentId !== null && String(next.assigneeAgentId).trim() !== '') {
+      next.assigneeAgentId = this._validateActiveAgentId(next.assigneeAgentId, 'assigneeAgentId');
+    }
+    if (next.visibility !== undefined || next.allowedAgents !== undefined) {
+      if (!this.policy.canChangeVisibility(this.auth, resource)) {
+        this._forbid('Only the owning agent can change visibility or the restricted allowlist', 'change_visibility', id);
+      }
+      const visibility = next.visibility !== undefined
+        ? this._normalizeVisibilityInput(next.visibility)
+        : raw.visibility ?? 'global';
+      const allowedAgents = visibility === 'restricted'
+        ? (next.allowedAgents !== undefined ? this._validateAllowedAgents(next.allowedAgents) : parseIds(raw.allowed_agents))
+        : [];
+      next.visibility = visibility;
+      next.allowedAgents = allowedAgents;
+    }
+    return this.collab.updateTask(id, next, {
+      expectedVersion,
+      actor: this.auth.agentId,
+    });
+  }
+
+  releaseTask(id, options = {}) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    const nextAssignee = options.nextAssignee !== undefined && options.nextAssignee !== null && String(options.nextAssignee).trim() !== ''
+      ? this._validateActiveAgentId(options.nextAssignee, 'nextAssignee')
+      : null;
+    return this.collab.releaseTask(id, {
+      actor: this.auth.agentId,
+      expectedVersion: options.expectedVersion,
+      nextAssignee,
+    });
+  }
+
+  completeTask(id, input = {}, expectedVersion) {
+    const raw = this._requireTaskRaw(id);
+    this._authorize('update', taskResourceForRow(raw, this.ownerId));
+    const handoffToAgent = this._validateActiveAgentId(input.handoffToAgent, 'handoffToAgent');
+    const task = this.collab.completeTask(
+      id,
+      {
+        resultSummary: input.resultSummary,
+        resultMemoryIds: input.resultMemoryIds,
+        handoff: input.handoff,
+        submitForReview: Boolean(input.submitForReview),
+        handoffToAgent,
+      },
+      { expectedVersion, actor: this.auth.agentId },
+    );
+
+    let handoffMessage = null;
+    if (handoffToAgent) {
+      const kind = input.submitForReview ? 'review' : 'handoff';
+      const subject = `${input.submitForReview ? '[Review]' : '[Handoff]'} ${task.title}`;
+      const body = input.handoffNote?.trim() || input.resultSummary?.trim() || `Task "${task.title}" updated to ${task.status}.`;
+      handoffMessage = this.collab.sendMessage(
+        {
+          toAgentId: handoffToAgent,
+          taskId: task.id,
+          kind,
+          subject,
+          body,
+          payload: {
+            taskStatus: task.status,
+            taskVersion: task.version,
+            resultMemoryIds: task.resultMemoryIds,
+            handoff: task.handoff,
+          },
+        },
+        { actor: this.auth.agentId },
+      );
+    }
+    return { task, handoffMessage };
+  }
+
+  sendMessage(input = {}) {
+    this._authorize('create', {
+      ownerId: this.auth.ownerId,
+      ownerAgentId: this.auth.agentId,
+      visibility: 'global',
+      allowedAgents: [],
+    });
+    const toAgentId = this._validateActiveAgentId(input.toAgentId, 'toAgentId');
+    if (input.taskId) {
+      const taskRaw = this.collab.getTaskRaw(input.taskId);
+      if (!taskRaw) throw badRequest(`taskId references unknown task: ${input.taskId}`);
+      this._authorize('read', taskResourceForRow(taskRaw, this.ownerId));
+    }
+    return this.collab.sendMessage(
+      { ...input, toAgentId },
+      { actor: this.auth.agentId },
+    );
+  }
+
+  getInbox(args = {}) {
+    this._authorize('list');
+    return this.collab.getInbox(this.auth.agentId, {
+      unreadOnly: Boolean(args.unreadOnly),
+      kind: args.kind,
+      taskId: args.taskId,
+      includeSent: Boolean(args.includeSent),
+      limit: args.limit,
+    });
+  }
+
+  ackMessage(messageIds) {
+    this._authorize('list');
+    const list = Array.isArray(messageIds) ? messageIds : [messageIds];
+    return this.collab.ackMessages(this.auth.agentId, list);
+  }
+
+  collabSummary() {
+    this._authorize('list');
+    return this.collab.summary({
+      policyFilter: this.policy.readFilter(this.auth, 't'),
+      viewerAgentId: this.auth.agentId,
+    });
   }
 
   close() {
