@@ -22,7 +22,22 @@
     input[type=password] { width:100%; padding:10px 12px; border:1px solid #cfd6e4; border-radius:8px; font:inherit; }
     button { border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:8px; padding:8px 13px; cursor:pointer; font:inherit; }
     button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+    button.danger { background:#fff; border-color:#f5c2c0; color:var(--bad); }
+    button.danger:hover { background:#feeceb; }
+    button.sm { padding:4px 9px; font-size:12px; border-radius:6px; }
     button:hover { filter:brightness(.97); }
+    .pill.live { background:#e6f5ee; color:var(--good); font-weight:600; }
+    .pill.live::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--good); display:inline-block; animation:pulse 1.3s infinite; }
+    @keyframes pulse { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.35; transform:scale(.85); } }
+    .log-drawer { margin-top:12px; border:1px solid #1e293b; background:#0d1526; color:#e2e8f0; border-radius:10px; overflow:hidden; }
+    .log-head { padding:9px 13px; background:#142038; border-bottom:1px solid #22304d; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; font-size:12px; }
+    .log-body { max-height:320px; overflow-y:auto; padding:10px 13px; font-family:ui-monospace, "Cascadia Code", Consolas, monospace; font-size:12px; line-height:1.6; }
+    .log-line { display:flex; gap:8px; padding:1px 0; word-break:break-word; }
+    .log-ts { color:#7c90b2; flex:none; }
+    .log-tag { color:#7dd3fc; flex:none; }
+    .log-line.stderr .log-tag, .log-line.stderr .log-msg { color:#fca5a5; }
+    .log-line.stage .log-msg { color:#86efac; font-weight:600; }
+    .log-line.finish .log-msg { color:#fde68a; font-weight:600; }
     .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
     .row.between { justify-content:space-between; }
     .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin:0 0 16px; }
@@ -89,6 +104,21 @@
       </div>
 
       <section class="panel">
+        <div class="row between" style="margin-bottom:8px">
+          <h2 style="margin:0">实时派单监视器<small>4×4 直派实时阶段、耗时、脱敏流式日志与一键中途取消</small></h2>
+          <span id="liveCountPill" class="pill off">空闲</span>
+        </div>
+        <div id="dispatchesBox"></div>
+        <div id="logDrawer" class="log-drawer" hidden>
+          <div class="log-head">
+            <div><strong id="logDrawerTitle">实时日志</strong> <span id="logDrawerMeta" class="mono" style="color:#94a3b8;margin-left:8px"></span></div>
+            <div class="row"><button id="logCancelBtn" class="danger sm" type="button" hidden>取消运行</button><button id="logCloseBtn" class="sm" type="button">关闭日志</button></div>
+          </div>
+          <div id="logDrawerBody" class="log-body"></div>
+        </div>
+      </section>
+
+      <section class="panel">
         <h2>多 Agent 协作任务看板<small>仅展示管理员有权查看的可见任务；不绕过其他 Agent 的 private 任务</small></h2>
         <div id="tasksBox"></div>
       </section>
@@ -140,13 +170,186 @@
     </div>
   </main>
   <script>
-    const state = { token: sessionStorage.getItem('agentMemoryHubToken') || '', timer: null, loading: false };
+    const state = {
+      token: sessionStorage.getItem('agentMemoryHubToken') || '',
+      timer: null,
+      loading: false,
+      dispatches: [],
+      watchingTaskId: null,
+      watchAbort: null,
+      watchVersion: null,
+      watchActive: false,
+    };
     const $ = (id) => document.getElementById(id);
     const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
     const fmtTime = (value) => { if (!value) return '—'; const date = new Date(value); return Number.isNaN(date.getTime()) ? esc(value) : date.toLocaleString('zh-CN', { hour12:false }); };
+    const fmtShortTime = (value) => { if (!value) return '--:--:--'; const date = new Date(value); return Number.isNaN(date.getTime()) ? '--:--:--' : date.toLocaleTimeString('zh-CN', { hour12:false }); };
+    const fmtDuration = (ms) => {
+      const n = Number(ms);
+      if (!Number.isFinite(n) || n < 0) return '—';
+      const sec = Math.floor(n / 1000);
+      if (sec < 60) return sec + 's';
+      const min = Math.floor(sec / 60);
+      return min + 'm ' + (sec % 60) + 's';
+    };
     const fmtBytes = (n) => { if (!Number.isFinite(Number(n))) return '—'; const units = ['B','KB','MB','GB']; let v = Number(n), i = 0; while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; } return v.toFixed(i ? 1 : 0) + ' ' + units[i]; };
     function setStatus(text, cls) { const pill = $('servicePill'); pill.textContent = text; pill.className = 'pill ' + (cls || ''); }
-    function showLogin(message = '') { $('dashboard').hidden = true; $('loginView').hidden = false; $('refreshBtn').hidden = true; $('logoutBtn').hidden = true; $('loginMessage').textContent = message; setStatus('未连接', 'off'); }
+    function stopWatching(hideDrawer = true) {
+      if (state.watchAbort) { try { state.watchAbort.abort(); } catch {} state.watchAbort = null; }
+      state.watchingTaskId = null;
+      state.watchActive = false;
+      state.watchVersion = null;
+      if (hideDrawer) $('logDrawer').hidden = true;
+    }
+    function showLogin(message = '') { stopWatching(true); $('dashboard').hidden = true; $('loginView').hidden = false; $('refreshBtn').hidden = true; $('logoutBtn').hidden = true; $('loginMessage').textContent = message; setStatus('未连接', 'off'); }
+    function appendLogEvents(events, reset = false) {
+      const body = $('logDrawerBody');
+      if (reset) body.innerHTML = '';
+      if (!Array.isArray(events) || !events.length) {
+        if (reset) body.innerHTML = '<div style="color:#94a3b8">暂无流式输出，等待子进程事件...</div>';
+        return;
+      }
+      const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
+      const frag = document.createDocumentFragment();
+      for (const ev of events) {
+        const div = document.createElement('div');
+        const cls = ev.stream === 'stderr' ? 'stderr' : (ev.kind === 'stage' ? 'stage' : (ev.kind === 'finish' ? 'finish' : ''));
+        div.className = 'log-line ' + cls;
+        div.innerHTML = '<span class="log-ts">' + esc(fmtShortTime(ev.ts)) + '</span><span class="log-tag">[' + esc(ev.stage || ev.stream || 'log') + ']</span><span class="log-msg">' + esc(ev.text || '') + '</span>';
+        frag.appendChild(div);
+      }
+      body.appendChild(frag);
+      if (reset || nearBottom) body.scrollTop = body.scrollHeight;
+    }
+    function updateDrawerHeader(task, progress) {
+      const stage = progress?.stage || task?.status || '—';
+      const active = Boolean(progress?.active);
+      state.watchActive = active;
+      if (task?.version) state.watchVersion = task.version;
+      $('logDrawerTitle').textContent = (progress?.title || task?.title || state.watchingTaskId || '实时日志');
+      const chain = (progress?.callerAgentId || '?') + ' → ' + (progress?.executorAgentId || '?') + (progress?.reviewerAgentId ? (' · 审:' + progress.reviewerAgentId) : '');
+      $('logDrawerMeta').textContent = stage + ' · ' + chain + ' · ' + fmtDuration(progress?.elapsedMs ?? 0) + (progress?.pid ? (' · pid ' + progress.pid) : '');
+      $('logCancelBtn').hidden = !active;
+    }
+    async function watchTaskStream(taskId) {
+      stopWatching(false);
+      state.watchingTaskId = taskId;
+      $('logDrawer').hidden = false;
+      $('logDrawerTitle').textContent = '连接实时流 ' + taskId + ' ...';
+      $('logDrawerMeta').textContent = '';
+      $('logDrawerBody').innerHTML = '<div style="color:#94a3b8">正在连接 SSE 流...</div>';
+      const ac = new AbortController();
+      state.watchAbort = ac;
+      try {
+        const resp = await fetch('/api/tasks/' + encodeURIComponent(taskId) + '/stream', {
+          headers: { Authorization: 'Bearer ' + state.token },
+          signal: ac.signal,
+          cache: 'no-store',
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error('HTTP ' + resp.status);
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let eventType = 'message';
+        let dataLines = [];
+        const flushFrame = () => {
+          if (!dataLines.length) return;
+          const raw = dataLines.join('\n');
+          dataLines = [];
+          try {
+            const payload = JSON.parse(raw);
+            if (eventType === 'snapshot') {
+              updateDrawerHeader(payload.task, payload.progress);
+              appendLogEvents(payload.events || [], true);
+            } else if (eventType === 'update') {
+              updateDrawerHeader(payload.task, payload.progress);
+              appendLogEvents(payload.events || [], false);
+            } else if (eventType === 'done') {
+              state.watchActive = false;
+              $('logCancelBtn').hidden = true;
+              load();
+            } else if (eventType === 'error') {
+              appendLogEvents([{ ts: new Date().toISOString(), stage: 'error', stream: 'stderr', text: payload.message || payload.code || 'stream error' }], false);
+            }
+          } catch {}
+          eventType = 'message';
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? '';
+          for (const line of lines) {
+            if (line === '') { flushFrame(); continue; }
+            if (line.startsWith(':')) continue;
+            if (line.startsWith('event:')) eventType = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+        }
+        flushFrame();
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          appendLogEvents([{ ts: new Date().toISOString(), stage: 'stream', stream: 'stderr', text: '流中断: ' + (err?.message || String(err)) }], false);
+        }
+      }
+    }
+    async function cancelDispatchTask(taskId, version) {
+      if (!taskId || !state.token) return;
+      if (!window.confirm('确认中途取消该任务的运行并终止后台子进程？Worktree 现场会保留。')) return;
+      try {
+        let ver = version;
+        if (!ver) {
+          const info = await fetch('/api/tasks/' + encodeURIComponent(taskId), { headers: { Authorization: 'Bearer ' + state.token }, cache: 'no-store' }).then((r) => r.json());
+          ver = info?.task?.version;
+        }
+        const resp = await fetch('/api/tasks/' + encodeURIComponent(taskId) + '/cancel', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expectedVersion: Number(ver || 1), reason: 'Cancelled from /admin live monitor' }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error?.message || ('HTTP ' + resp.status));
+        load();
+      } catch (err) {
+        $('errorBanner').style.display = 'block';
+        $('errorBanner').textContent = '取消失败：' + (err?.message || String(err));
+      }
+    }
+    function renderDispatches(dispatches) {
+      state.dispatches = dispatches || [];
+      const activeCount = state.dispatches.filter((d) => d.active).length;
+      const pill = $('liveCountPill');
+      pill.textContent = activeCount > 0 ? ('运行中 ' + activeCount) : '空闲';
+      pill.className = 'pill ' + (activeCount > 0 ? 'live' : 'off');
+      $('dispatchesBox').innerHTML = table(
+        ['阶段','任务','调用链 / 审查','分支 / 耗时','最新实时输出','操作'],
+        state.dispatches.map((d) => {
+          const cls = d.active ? 'live' : (d.stage === 'succeeded' ? 'good' : (d.stage === 'cancelled' ? 'off' : 'bad'));
+          const chain = esc(d.callerAgentId || '?') + ' → <strong>' + esc(d.executorAgentId || '?') + '</strong>' + (d.adapter ? ' (' + esc(d.adapter) + ')' : '')
+            + (d.reviewerAgentId ? ('<div class="muted">审: ' + esc(d.reviewerAgentId) + (d.reviewerAdapter ? ' (' + esc(d.reviewerAdapter) + ')' : '') + '</div>') : '');
+          const branchInfo = '<div class="mono">' + esc(d.branch || '—') + '</div><div class="muted mono">' + fmtDuration(d.elapsedMs) + ' · #' + esc(d.attempt ?? d.attemptCount ?? 1) + (d.pid ? (' · pid ' + esc(d.pid)) : '') + '</div>';
+          const btns = '<div class="row" style="gap:6px"><button type="button" class="sm" data-watch="' + esc(d.taskId) + '">看实时日志</button>'
+            + (d.active ? ('<button type="button" class="sm danger" data-cancel="' + esc(d.taskId) + '" data-ver="' + esc(d.taskVersion || 1) + '">取消</button>') : '')
+            + '</div>';
+          return '<tr><td><span class="pill ' + cls + '">' + esc(d.stage || d.taskStatus || '—') + '</span></td>'
+            + '<td><strong>' + esc(d.title || d.taskId) + '</strong><div class="muted mono">' + esc(d.taskId) + '</div></td>'
+            + '<td>' + chain + '</td>'
+            + '<td>' + branchInfo + '</td>'
+            + '<td class="mono">' + esc((d.lastLine || '—').slice(0, 140)) + '</td>'
+            + '<td>' + btns + '</td></tr>';
+        }),
+        '暂无直派运行记录（发起 dispatch_task 后会在此实时显示进度与日志）',
+      );
+      $('dispatchesBox').querySelectorAll('button[data-watch]').forEach((btn) => {
+        btn.addEventListener('click', () => watchTaskStream(btn.getAttribute('data-watch')));
+      });
+      $('dispatchesBox').querySelectorAll('button[data-cancel]').forEach((btn) => {
+        btn.addEventListener('click', () => cancelDispatchTask(btn.getAttribute('data-cancel'), Number(btn.getAttribute('data-ver'))));
+      });
+    }
     function table(headers, rows, emptyText = '暂无数据') {
       if (!rows.length) return '<div class="empty">' + esc(emptyText) + '</div>';
       return '<table><thead><tr>' + headers.map((h) => '<th>' + esc(h) + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
@@ -182,6 +385,7 @@
       $('agentsBox').innerHTML = table(['Agent','状态 / 能力','权限','在线','最近活动','Active tokens'], agents.map((a) =>
         '<tr><td><strong>' + esc(a.name) + '</strong><div class="muted mono">' + esc(a.id) + '</div></td><td><span class="pill ' + (a.presence === 'blocked' ? 'bad' : (a.presence === 'busy' ? 'good' : 'off')) + '">' + esc(a.presence || 'idle') + '</span><div class="chips" style="margin-top:4px">' + (a.capabilities || []).map((c) => '<span class="chip">' + esc(c) + '</span>').join('') + '</div></td><td><div class="chips">' + (a.permissions || []).map((p) => '<span class="chip">' + esc(p) + '</span>').join('') + '</div></td><td>' + (a.online ? '<span class="pill good">在线</span>' : '<span class="pill off">离线</span>') + '</td><td class="mono">' + fmtTime(a.lastSeenAt) + '</td><td>' + esc(a.activeTokenCount ?? 0) + '</td></tr>'
       ));
+      renderDispatches(data.dispatches || []);
       const activeTasks = collab.activeTasks || [];
       $('tasksBox').innerHTML = table(
         ['状态','优先级','任务','Scope','认领 / 归属','租约 / 版本'],
@@ -244,8 +448,10 @@
     $('loginForm').addEventListener('submit', (event) => { event.preventDefault(); state.token = $('tokenInput').value.trim(); if (!state.token) return; sessionStorage.setItem('agentMemoryHubToken', state.token); $('tokenInput').value = ''; load(); });
     $('refreshBtn').addEventListener('click', load);
     $('logoutBtn').addEventListener('click', () => { state.token = ''; sessionStorage.removeItem('agentMemoryHubToken'); showLogin(); });
+    $('logCloseBtn').addEventListener('click', () => stopWatching(true));
+    $('logCancelBtn').addEventListener('click', () => { if (state.watchingTaskId) cancelDispatchTask(state.watchingTaskId, state.watchVersion); });
     if (state.token) load(); else showLogin();
-    state.timer = setInterval(() => { if (state.token && document.visibilityState === 'visible') load(); }, 5000);
+    state.timer = setInterval(() => { if (state.token && document.visibilityState === 'visible') load(); }, 3000);
   </script>
 </body>
 </html>

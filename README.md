@@ -8,8 +8,8 @@ Local-first, policy-enforced **Multi-Agent Shared Memory & Collaboration Hub** f
 - **Mandatory token auth** for MCP stdio & local HTTP API (only SHA-256 token hashes are stored in SQLite; `admin` does **not** bypass `private`/`restricted` visibility or direct messages)
 - **Multi-agent collaboration primitives (Schema v6)**:
   - **Shared task queue & audited state machine** (`queued → claimed → running → reviewing → succeeded | failed | cancelled`) with DAG dependencies (`dependsOn`), `acceptanceCriteria`, `dedupeKey`, `expectedVersion` optimistic locks, immutable `task_transitions`, atomic `claim_task` (`BEGIN IMMEDIATE`), and **expiring leases**
-  - **Lightweight task dispatcher (`bin/dispatcher.js`)** consuming only explicit dispatch events (`task.queued`, `task.retry_requested`) with persisted event cursor (`dispatcher_state`), per-event deduplication (`dispatcher_processed_events`), Leader Lease concurrency protection, and automatic crash recovery
-  - **Isolated Git worktree execution & independent read-only review** (`src/worktree.js`, `src/adapters.js`): dedicated `agent-task/<id>` worktree/branch per task without touching the main workspace; headless Claude Code adapter (`shell: false`, stdin prompt, timeout/cancellation/output cap/token redaction); independent reviewer adapter enforcing **no self-review** (`SELF_REVIEW_FORBIDDEN`); **never auto-pushes, auto-merges, or deletes branches**
+  - **Lightweight task dispatcher & 4×4 mesh dual-mode direct dispatch (`bin/dispatcher.js`, `src/direct-dispatch.js`, `src/run-progress.js`, MCP `dispatch_task` / `get_task_progress`, HTTP `POST /api/tasks/:id/dispatch` / `GET /api/tasks/:id/stream`)**: supports both event-driven queue dispatch (`task.queued`, `task.retry_requested` with persisted cursor, deduplication, Leader Lease, and crash recovery) and controlled any-to-any single-task direct dispatch via a shared centralized config file (`AGENT_MEMORY_DISPATCH_CONFIG_FILE`, hot-reloaded per call, fail-closed `allowedRepos` allowlist, explicit `defaultRepoPath: null` anti-misdispatch guard, zero identity spoofing via server-side executor token files); supports **`background: true` non-blocking execution**, real-time sanitized streaming logs (`<dbDir>/run-logs/`), live progress inspection (`get_task_progress` + `/admin` SSE live monitor), and **cross-process mid-flight cancellation** (`cancel_task` / `/admin` Cancel button); protected by **double anti-recursion guardrails** (env-propagated call depth `maxDepth` + call-chain cycle detection `DISPATCH_CYCLE_DETECTED` AND SQLite-backed global concurrency slot locks `DISPATCH_CONCURRENCY_LIMIT`); **never hijacks manual `open` tasks** and automatically sends Inbox handoff notifications + surfaces Phase 3 branch/worktree/review/recent-completion context in auto-recall hooks so all desktop agent windows stay 100% in sync
+  - **Isolated Git worktree execution & true 4-agent heterogeneous read-only review** (`src/worktree.js`, `src/adapters.js`): dedicated `agent-task/<id>` worktree/branch per task without touching the main workspace; pluggable `createAdapterRegistry()` with built-in headless adapters for **Claude Code** (`claude.exe -p`), **OpenAI Codex** (`codex.exe exec --sandbox workspace-write|read-only`), **DeepSeek Harness** (`DeepSeek Harness.exe --profile headless --permission-mode workspace-write|read-only`, `shell: false`), and **Antigravity CLI** (`agy --output-format json --mode auto|plan -p`, prompt via stdin); automatic per-agent adapter routing + 3rd-party-preferring heterogeneous read-only reviewer routing enforcing **no self-review** (`SELF_REVIEW_FORBIDDEN`); **never auto-pushes, auto-merges, or deletes branches**
   - **Soft resource locks with monotonic fencing tokens** (`acquire_lock`, `release_lock`, `list_locks`) with cross-platform path normalization and automatic lock release on task completion
   - **Agent capability directory & presence** (`set_agent_status`, `list_agents_directory`, `matchMyCapabilities` task routing)
   - **Async inbox & structured handoff protocol** (`send_message`, `get_inbox`, `ack_message`, validated `handoff` packets auto-rendered into recipient messages on `complete_task`)
@@ -17,10 +17,10 @@ Local-first, policy-enforced **Multi-Agent Shared Memory & Collaboration Hub** f
 - **Optimistic concurrency & auditability** (`expectedVersion`, `VERSION_CONFLICT` with current record, immutable version history, restore, audit log, incremental `events` cursor)
 - **Honest hybrid retrieval** (default **FTS5/BM25 lexical search** with CJK + code tokenizer; pluggable `fastembed` / Ollama / OpenAI embedding adapters with automatic fallback to FTS5)
 - **Verified**:
-  - **Simulated CLI & unit/integration tests**: `node --test` **36/36 passing** across Ubuntu & Windows CI (covers success, CLI non-zero exit failure, timeout, cancellation, review block → retry → approve, self-review prohibition, concurrency & crash recovery; isolated temp DBs & temp Git repos).
-  - **Real headless Claude Code CLI acceptance**: Verified in an isolated temp Git repo & temp DB (`scripts/accept-phase3-claude.mjs --mode live --confirm-paid-call`, 2 live calls: `claude.exe` executor + independent read-only `--tools ""` reviewer `codex`) — task transitioned `queued → claimed → running → reviewing → succeeded`, main workspace remained untouched, task branch preserved on worktree cleanup, and temp directory cleanly removed.
+  - **Simulated CLI & unit/integration tests**: `node --test` **45/45 passing** across Ubuntu & Windows CI (covers Phase 4A–4D 4×4 mesh `claude`/`codex`/`dsh`/`agy` auto-routing & 3rd-party heterogeneous cross-agent review, central `dispatch-config.json` hot-reload & explicit `defaultRepoPath: null`, `background: true` async dispatch, streaming `stream-json`/JSONL progress logs, HTTP SSE `/api/tasks/:id/stream`, cross-process mid-flight cancellation, anti-recursion depth/cycle/SQLite concurrency slot guards, dual-mode manual `open` task preservation, fail-closed repo allowlist, cross-agent non-spoofable executor tokens, recall/inbox handoff interop, per-attempt retry context & redaction, `claimed` vs `running` crash recovery, CLI failure/timeout/cancellation, and self-review prohibition; isolated temp DBs & temp Git repos).
+  - **Real headless Claude Code CLI acceptance & pilot**: Verified in isolated temp Git repos & temp DBs (`scripts/accept-phase3-claude.mjs --mode live --confirm-paid-call` 2 live calls + D-drive 3-scenario real coding pilot 7 live calls) — normal completion, review-changes-requested → retry reusing worktree → re-approval, and controlled short timeout all passed with main workspace untouched and task branches preserved.
 
-> **Scope note**: Designed for local multi-agent workflows. Remote ChatGPT Web OAuth/HTTPS MCP connectors, full multi-tenant SaaS features, and automatic git push/merge/branch deletion are intentionally out of scope for v0.6.
+> **Scope note**: Designed for local multi-agent workflows. Remote ChatGPT Web OAuth/HTTPS MCP connectors, full multi-tenant SaaS features, and automatic git push/merge/branch deletion are intentionally out of scope for v0.7.
 
 ---
 
@@ -36,7 +36,7 @@ flowchart LR
   end
 
   subgraph Hub["Shared Memory & Collaboration Hub (Node.js >= 22.5)"]
-    MCP["MCP stdio Server\n(37 tools · AGENT_MEMORY_TOKEN required)"]
+    MCP["MCP stdio Server\n(39 tools · AGENT_MEMORY_TOKEN required)"]
     SVC["SharedMemoryHub\nAuth · Policy · Tasks · Locks · Capabilities · Inbox"]
     DISP["Task Dispatcher + Worktree + CLI Adapters\n(Persisted Cursor · Leader Lease · Isolated Branch · Independent Review)"]
     HTTP["Local HTTP API + /admin\n(127.0.0.1 only · Bearer · Rate Limit)"]
@@ -177,11 +177,11 @@ Set `AGENT_MEMORY_EMBEDDING_PROVIDER=fastembed` in the MCP/HTTP server environme
 ```text
 agent-memory/
   bin/                  CLI, MCP stdio entry, bootstrap, hub server, dispatcher, recall hooks, embeddings indexer
-  src/                  store, collab, dispatcher, worktree, adapters, policy, hub, hub-tools, http-server, admin UI, embeddings, recall, tokenize
-  scripts/              local-embed-server.py (loopback-only fastembed HTTP server)
-  test/                 35 node:test tests (isolated temp DBs & temp git repos)
+  src/                  store, collab, dispatcher, direct-dispatch, run-progress, worktree, adapters, policy, hub, hub-tools, http-server, admin UI, embeddings, recall, tokenize
+  scripts/              local-embed-server.py, accept-phase3-claude.mjs
+  test/                 45 node:test tests (isolated temp DBs & temp git repos)
   .github/workflows/    CI (Node 24 on Ubuntu + Windows + secret safety check)
-  docs/                 ARCHITECTURE.md, OPERATIONS.md, ACCEPTANCE_REPORT.md
+  docs/                 ARCHITECTURE.md, PROJECT_FRAMEWORK.md, OPERATIONS.md, ACCEPTANCE_REPORT.md
   dsh-bundle/           DeepSeek Harness MCP bundle + example config
   dsh-recall-bundle/    DeepSeek Harness auto-recall plugin + example config
 ```

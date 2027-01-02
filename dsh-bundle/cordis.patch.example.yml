@@ -13,3 +13,5 @@
           AGENT_MEMORY_AGENT: 'deepseek-harness'
           AGENT_MEMORY_DB: '/path/to/.agent-memory/memory.db'
           AGENT_MEMORY_TOKEN: '<YOUR_AGENT_TOKEN>'
+          # Optional: enable 4x4 mesh direct dispatch via centralized local config (no plaintext tokens)
+          # AGENT_MEMORY_DISPATCH_CONFIG_FILE: '/path/to/.agent-memory/dispatch-config.json'

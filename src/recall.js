@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { CollaborationStore } from './collab.js';
+import { CollaborationStore, sanitizeSensitiveText } from './collab.js';
 import { resolveDbPath } from './paths.js';
 import { DEFAULT_OWNER_ID, MemoryPolicy } from './policy.js';
 import { AgentMemory } from './store.js';
@@ -73,6 +73,7 @@ export function buildRecallContext(options = {}) {
 
     let unreadMessages = [];
     let activeTasks = [];
+    let recentCompletedTasks = [];
     let otherLocks = [];
     const includeCollab = options.toolset === 'hub' && recallAgentId !== 'auto-recall' && options.includeCollab !== false;
     if (includeCollab) {
@@ -105,6 +106,11 @@ export function buildRecallContext(options = {}) {
         }
       }
       activeTasks = [...taskMap.values()].slice(0, maxCollabTasks);
+      recentCompletedTasks = collab.listRecentDispatchedTasks({
+        agentId: recallAgentId,
+        policyFilter: taskFilter,
+        limit: options.maxRecentCompleted ?? 3,
+      });
       otherLocks = collab.listLocks({
         scope: projectScope ?? undefined,
         excludeHolder: recallAgentId,
@@ -112,8 +118,14 @@ export function buildRecallContext(options = {}) {
       });
     }
 
-    if (memories.length === 0 && unreadMessages.length === 0 && activeTasks.length === 0 && otherLocks.length === 0) {
-      return { text: '', memories: [], unreadMessages: [], activeTasks: [], otherLocks: [] };
+    if (
+      memories.length === 0 &&
+      unreadMessages.length === 0 &&
+      activeTasks.length === 0 &&
+      recentCompletedTasks.length === 0 &&
+      otherLocks.length === 0
+    ) {
+      return { text: '', memories: [], unreadMessages: [], activeTasks: [], recentCompletedTasks: [], otherLocks: [] };
     }
 
     const sections = [];
@@ -137,7 +149,7 @@ export function buildRecallContext(options = {}) {
       sections.push(lines.join('\n'));
     }
 
-    if (unreadMessages.length > 0 || activeTasks.length > 0 || otherLocks.length > 0) {
+    if (unreadMessages.length > 0 || activeTasks.length > 0 || recentCompletedTasks.length > 0 || otherLocks.length > 0) {
       const lines = [
         `[Multi-agent collaboration — pending items for ${recallAgentId}]`,
       ];
@@ -160,7 +172,36 @@ export function buildRecallContext(options = {}) {
           lines.push(
             `${index + 1}. [${task.status} · P${task.priority}] ${task.title} (id: ${task.id}; scope: ${task.scope}; ${assignee}; v${task.version})`,
           );
-          if (task.description) lines.push(`   ${snippet(task.description, 300)}`);
+          const detail = task.description || (task.goal && task.goal !== task.title ? task.goal : '');
+          if (detail) lines.push(`   ${snippet(detail, 300)}`);
+          const metaParts = [];
+          if (task.worktreeBranch) metaParts.push(`branch: ${task.worktreeBranch}`);
+          if (task.worktreePath) metaParts.push(`worktree: ${task.worktreePath}`);
+          if (task.attemptCount > 0) metaParts.push(`attempt: ${task.attemptCount}/${task.maxAttempts}`);
+          if (metaParts.length > 0) lines.push(`   [dispatch] ${metaParts.join(' | ')}`);
+          const rev = task.reviewResult && typeof task.reviewResult === 'object' ? task.reviewResult : null;
+          const verdict = rev ? String(rev.verdict ?? '').trim().toLowerCase() : '';
+          if (verdict && verdict !== 'approved') {
+            const issues = Array.isArray(rev.blockingIssues) && rev.blockingIssues.length
+              ? ` | blocking: ${rev.blockingIssues.join('; ')}`
+              : '';
+            lines.push(`   [review:${verdict}] ${snippet(sanitizeSensitiveText(`${rev.summary ?? ''}${issues}`, 300), 260)}`);
+          } else if (task.lastError) {
+            lines.push(`   [lastError] ${snippet(sanitizeSensitiveText(task.lastError, 300), 260)}`);
+          }
+        });
+      }
+      if (recentCompletedTasks.length > 0) {
+        lines.push(`Recently completed dispatched tasks (last 24h, not auto-merged — ${recentCompletedTasks.length}):`);
+        recentCompletedTasks.forEach((task, index) => {
+          const branchPart = task.worktreeBranch ? `; branch: ${task.worktreeBranch}` : '';
+          const reviewPart = task.reviewResult?.verdict ? `; review: ${task.reviewResult.verdict}` : '';
+          lines.push(
+            `${index + 1}. [${task.status}] ${task.title} (id: ${task.id}${branchPart}${reviewPart}; v${task.version})`,
+          );
+          if (task.resultSummary) {
+            lines.push(`   ${snippet(sanitizeSensitiveText(task.resultSummary, 300), 260)}`);
+          }
         });
       }
       if (otherLocks.length > 0) {
@@ -173,12 +214,12 @@ export function buildRecallContext(options = {}) {
         });
       }
       lines.push(
-        'Use get_inbox / ack_message to handle messages, claim_task / update_task / complete_task for tasks, and acquire_lock / release_lock before editing shared files.',
+        'Use get_inbox / ack_message to handle messages, claim_task / update_task / complete_task for tasks, get_task_history to inspect dispatched runs, and acquire_lock / release_lock before editing shared files.',
       );
       sections.push(lines.join('\n'));
     }
 
-    return { text: sections.join('\n\n'), memories, unreadMessages, activeTasks, otherLocks };
+    return { text: sections.join('\n\n'), memories, unreadMessages, activeTasks, recentCompletedTasks, otherLocks };
   } finally {
     store.close();
   }

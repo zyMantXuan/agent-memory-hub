@@ -1,6 +1,13 @@
 import { z } from 'zod';
 import { MEMORY_CATEGORIES, MEMORY_KINDS, MEMORY_VISIBILITIES } from './store.js';
 import { AGENT_PRESENCES, MESSAGE_KINDS, TASK_STATUSES } from './collab.js';
+import {
+  getDirectTaskProgress,
+  listVisibleDispatchProgress,
+  loadDirectDispatchConfigFromEnv,
+  requestDispatchCancel,
+  runDirectTaskDispatch,
+} from './direct-dispatch.js';
 
 const kindSchema = z.enum(MEMORY_KINDS);
 const categorySchema = z.enum(MEMORY_CATEGORIES);
@@ -145,7 +152,8 @@ function summaryResult(memory, extra = {}) {
  * Register the unified Hub tool surface. Used only for authenticated clients;
  * the legacy tool names stay available on local stdio channels.
  */
-export function registerHubTools(server, hub) {
+export function registerHubTools(server, hub, options = {}) {
+  const dispatchConfig = options.dispatchConfig ?? null;
   const register = (name, title, description, inputSchema, annotations, handler) => {
     server.registerTool(name, { title, description, inputSchema, annotations }, async (args) => {
       try {
@@ -699,6 +707,7 @@ export function registerHubTools(server, hub) {
       expectedVersion: z.number().int().min(1),
       reason: z.string().max(500).optional(),
       resetAttempts: z.boolean().optional(),
+      clearAssignee: z.boolean().optional().describe('Set false to keep the previous assigneeAgentId on retry (default true).'),
     }),
     writeAnnotations('Retry a task'),
     (args) => textResult({ task: hub.retryTask(args.id, args) }),
@@ -706,15 +715,22 @@ export function registerHubTools(server, hub) {
 
   register(
     'cancel_task',
-    'Cancel a task',
-    'Cancel a task (terminal state) and release any resource locks held for it. Requires expectedVersion.',
+    'Cancel a task and stop any running background dispatch',
+    'Cancel a task (terminal state), signal any active in-flight direct-dispatch subprocess (same-process or cross-process) to terminate immediately, and release any resource locks held for it. Requires expectedVersion.',
     z.object({
       id: idSchema,
       expectedVersion: z.number().int().min(1),
       reason: z.string().max(500).optional(),
     }),
     writeAnnotations('Cancel a task'),
-    (args) => textResult({ task: hub.cancelTask(args.id, args) }),
+    (args) => {
+      const task = hub.cancelTask(args.id, args);
+      const cancelSignal = requestDispatchCancel(hub.store?.dbPath, args.id, {
+        actor: hub.auth.agentId,
+        reason: args.reason,
+      });
+      return textResult({ task, cancelSignal });
+    },
   );
 
   register(
@@ -750,5 +766,83 @@ export function registerHubTools(server, hub) {
     z.object({ dispatcherId: z.string().max(80).optional() }),
     readAnnotations('Read dispatcher status'),
     (args) => textResult({ dispatcher: hub.getDispatcherState(args.dispatcherId ?? 'default') }),
+  );
+
+  // --- Phase 4A: controlled on-demand single-task direct dispatch (dual-mode safe) ---
+
+  register(
+    'dispatch_task',
+    'Dispatch one queued task directly into an isolated git worktree',
+    'Run controlled single-task direct dispatch for a queued task against an allowlisted git repository, using an isolated worktree, headless CLI adapter (claude/codex/dsh/agy) and optional independent read-only reviewer. Enforces recursion depth, call-chain cycle detection and SQLite concurrency slots. Never hijacks manual "open" tasks, never spoofs another agent identity, and never auto-merges or pushes branches. Use dryRun=true first to verify repo allowlist, branch, identities and command without spending model calls.',
+    z.object({
+      id: idSchema.describe('Task id (must be in "queued" status; manual "open" tasks are never hijacked).'),
+      repoPath: z.string().max(500).optional().describe('Target repository path (must match configured dispatch allowlist).'),
+      baseBranch: z.string().max(120).optional().describe('Git base branch for the isolated worktree (default: task.baseBranch or main).'),
+      adapter: z.string().max(60).optional().describe('Headless CLI adapter: auto (default, routes by executor agent: claude-code->claude, codex->codex, deepseek-harness->dsh, antigravity->agy), claude, codex, dsh, agy, or none.'),
+      reviewerAdapter: z.string().max(60).optional().describe('Optional reviewer CLI adapter: auto (default, routes independently by reviewerAgentId for cross-model review), claude, codex, dsh, agy, or none.'),
+      executorAgentId: z.string().max(80).optional().describe('Target executor agent id (claude-code / codex / deepseek-harness / antigravity; requires server-side executor token when different from caller).'),
+      reviewerAgentId: z.string().max(80).optional().describe('Independent reviewer agent id (must differ from executor agent).'),
+      noReview: z.boolean().optional().describe('Skip automated review step.'),
+      timeoutMs: z.number().int().min(1000).max(900_000).optional().describe('Hard subprocess timeout in milliseconds (1000-900000).'),
+      maxBudgetUsd: z.number().positive().max(20).optional().describe('Optional CLI budget cap hint in USD.'),
+      cleanupWorktreeOnSuccess: z.boolean().optional().describe('Remove worktree directory after succeeded run while preserving the task branch (default false).'),
+      notifyInbox: z.boolean().optional().describe('Send automatic inbox notification to owner/reviewer on completion or block (default true).'),
+      background: z.boolean().optional().describe('Start execution asynchronously in the background and return immediately without blocking this turn. Inspect live logs via get_task_progress and stop early via cancel_task.'),
+      dryRun: z.boolean().optional().describe('Validate allowlist, task state, mesh guards, git repo and command preview without creating a worktree or calling any model.'),
+    }),
+    writeAnnotations('Direct-dispatch one queued task'),
+    async (args) => {
+      const cfg = dispatchConfig ?? loadDirectDispatchConfigFromEnv();
+      const result = await runDirectTaskDispatch({
+        hub,
+        taskId: args.id,
+        config: cfg,
+        options: {
+          repoPath: args.repoPath,
+          baseBranch: args.baseBranch,
+          adapter: args.adapter,
+          reviewerAdapter: args.reviewerAdapter,
+          executorAgentId: args.executorAgentId,
+          reviewerAgentId: args.reviewerAgentId,
+          noReview: args.noReview,
+          timeoutMs: args.timeoutMs,
+          maxBudgetUsd: args.maxBudgetUsd,
+          cleanupWorktreeOnSuccess: args.cleanupWorktreeOnSuccess,
+          notifyInbox: args.notifyInbox,
+          background: args.background,
+          dryRun: args.dryRun,
+        },
+      });
+      return textResult(result);
+    },
+  );
+
+  register(
+    'get_task_progress',
+    'Inspect live progress and recent log lines of a dispatched task',
+    'Read real-time execution/review stage, elapsed time, active process status, and sanitized recent stream output for a visible task (or list active/recent dispatches when id is omitted). Works across all local MCP clients and the /admin monitor.',
+    z.object({
+      id: idSchema.optional().describe('Optional task id. Omit to list active and recent dispatched runs visible to this agent.'),
+      tailLines: z.number().int().min(1).max(200).optional().describe('Number of recent sanitized log lines to return (default 40).'),
+      sinceSeq: z.number().int().min(0).optional().describe('Only return log events with seq greater than sinceSeq for incremental polling.'),
+      activeOnly: z.boolean().optional().describe('When listing without id, return only currently running dispatches.'),
+      limit: z.number().int().min(1).max(50).optional().describe('Maximum runs to list when id is omitted (default 20).'),
+    }),
+    readAnnotations('Inspect live task dispatch progress'),
+    (args) => {
+      if (args.id) {
+        return textResult(
+          getDirectTaskProgress(hub, args.id, {
+            tailLines: args.tailLines ?? 40,
+            sinceSeq: args.sinceSeq ?? 0,
+          }),
+        );
+      }
+      const dispatches = listVisibleDispatchProgress(hub, {
+        limit: args.limit ?? 20,
+        activeOnly: Boolean(args.activeOnly),
+      });
+      return textResult({ count: dispatches.length, dispatches });
+    },
   );
 }

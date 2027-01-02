@@ -2,8 +2,16 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { buildEmbeddingRegistryFromEnv } from './embeddings.js';
+import {
+  getDirectTaskProgress,
+  listVisibleDispatchProgress,
+  loadDirectDispatchConfigFromEnv,
+  requestDispatchCancel,
+  runDirectTaskDispatch,
+} from './direct-dispatch.js';
 import { SharedMemoryHub } from './hub.js';
 import { resolveDbPath } from './paths.js';
+import { readTaskProgress } from './run-progress.js';
 
 const ADMIN_HTML = fs.readFileSync(fileURLToPath(new URL('./admin.html', import.meta.url)), 'utf8');
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -41,6 +49,9 @@ function sendError(res, error) {
     code === 'AUTH_FAILED' ? 401 :
     code === 'FORBIDDEN' ? 403 :
     code === 'SELF_REVIEW_FORBIDDEN' ? 403 :
+    code === 'SELF_DISPATCH_FORBIDDEN' ? 403 :
+    code === 'REPO_NOT_ALLOWED' ? 403 :
+    code === 'EXECUTOR_AUTH_NOT_CONFIGURED' ? 400 :
     code === 'NOT_FOUND' ? 404 :
     code === 'VERSION_CONFLICT' ? 409 :
     code === 'TASK_ALREADY_CLAIMED' ? 409 :
@@ -50,6 +61,9 @@ function sendError(res, error) {
     code === 'INVALID_STATE_TRANSITION' ? 409 :
     code === 'MAX_ATTEMPTS_EXCEEDED' ? 409 :
     code === 'DISPATCHER_LEASE_HELD' ? 409 :
+    code === 'DISPATCH_DEPTH_EXCEEDED' ? 409 :
+    code === 'DISPATCH_CYCLE_DETECTED' ? 409 :
+    code === 'DISPATCH_CONCURRENCY_LIMIT' ? 429 :
     code === 'VERSION_REQUIRED' ? 400 :
     code === 'RATE_LIMITED' ? 429 :
     code === 'AUTH_REQUIRED' ? 401 :
@@ -159,6 +173,7 @@ function dashboard(hub) {
     agents,
     codex,
     collab,
+    dispatches: listVisibleDispatchProgress(hub, { limit: 20 }),
     openaiClient: {
       localClient: 'codex',
       connected: Boolean(codex?.online),
@@ -176,11 +191,14 @@ function dashboard(hub) {
   };
 }
 
-export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, rateLimitMax = RATE_LIMIT_MAX, embeddingRegistry } = {}) {
+export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, rateLimitMax = RATE_LIMIT_MAX, embeddingRegistry, dispatchConfig } = {}) {
   const resolvedDbPath = resolveDbPath(dbPath);
   const resolvedEmbeddingRegistry = embeddingRegistry !== undefined
     ? embeddingRegistry
     : (buildEmbeddingRegistryFromEnv()?.registry ?? null);
+  const resolvedDispatchConfig = dispatchConfig !== undefined
+    ? dispatchConfig
+    : null;
   const buckets = new Map();
 
   function allow(tokenId) {
@@ -204,22 +222,157 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
     }
     let hub;
     try {
+      const rawToken = match[1].trim();
       hub = new SharedMemoryHub({
         dbPath: resolvedDbPath,
-        token: match[1].trim(),
+        token: rawToken,
         embeddingRegistry: resolvedEmbeddingRegistry,
       });
       if (!allow(hub.auth.tokenId)) {
         sendError(res, Object.assign(new Error('Rate limit exceeded; retry later'), { code: 'RATE_LIMITED' }));
         return;
       }
-      const payload = await handler(hub);
+      const payload = await handler(hub, rawToken);
       sendJson(res, 200, payload);
     } catch (error) {
       sendError(res, error);
     } finally {
       hub?.close();
     }
+  }
+
+  async function handleDispatchStream(req, res, taskId, sinceSeq = 0) {
+    const header = req.headers.authorization ?? '';
+    const authMatch = /^Bearer\s+(.+)$/i.exec(header);
+    if (!authMatch) {
+      sendError(res, Object.assign(new Error('Bearer token required'), { code: 'AUTH_REQUIRED' }));
+      return;
+    }
+    const rawToken = authMatch[1].trim();
+    let initialSnapshot;
+    let hub;
+    try {
+      hub = new SharedMemoryHub({
+        dbPath: resolvedDbPath,
+        token: rawToken,
+        embeddingRegistry: resolvedEmbeddingRegistry,
+      });
+      if (!allow(hub.auth.tokenId)) {
+        sendError(res, Object.assign(new Error('Rate limit exceeded; retry later'), { code: 'RATE_LIMITED' }));
+        return;
+      }
+      initialSnapshot = getDirectTaskProgress(hub, taskId, { tailLines: 120, sinceSeq });
+    } catch (error) {
+      sendError(res, error);
+      return;
+    } finally {
+      hub?.close();
+    }
+
+    baseHeaders(res);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-store',
+      Connection: 'keep-alive',
+    });
+
+    const writeSse = (eventName, data) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    let lastSeq = initialSnapshot.lastSeq ?? 0;
+    let lastUpdatedAt = initialSnapshot.progress?.updatedAt ?? null;
+    let lastTaskStatus = initialSnapshot.task?.status ?? null;
+    let closed = false;
+
+    writeSse('snapshot', initialSnapshot);
+    if (initialSnapshot.progress && !initialSnapshot.progress.active) {
+      writeSse('done', { taskId, outcome: initialSnapshot.progress.outcome, stage: initialSnapshot.progress.stage });
+      res.end();
+      return;
+    }
+
+    let ticks = 0;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(pollTimer);
+      clearTimeout(maxLifetimeTimer);
+      if (!res.writableEnded) res.end();
+    };
+
+    req.on('close', cleanup);
+    const maxLifetimeTimer = setTimeout(cleanup, 30 * 60 * 1000);
+    maxLifetimeTimer.unref?.();
+
+    const pollTimer = setInterval(() => {
+      if (closed || res.writableEnded) {
+        cleanup();
+        return;
+      }
+      ticks += 1;
+      // Re-verify token and read updated task state every ~2s (5 ticks * 400ms) or when events change.
+      const prog = readTaskProgress(resolvedDbPath, taskId, { tailLines: 120, sinceSeq: lastSeq });
+      const hasNewEvents = prog.events.length > 0;
+      const stateChanged = (prog.state?.updatedAt ?? null) !== lastUpdatedAt;
+
+      if (hasNewEvents || stateChanged || ticks % 5 === 0) {
+        let taskSummary = null;
+        let checkHub;
+        try {
+          checkHub = new SharedMemoryHub({
+            dbPath: resolvedDbPath,
+            token: rawToken,
+            embeddingRegistry: resolvedEmbeddingRegistry,
+          });
+          const task = checkHub.getTask(taskId);
+          if (!task) {
+            writeSse('error', { code: 'NOT_FOUND', message: 'Task no longer accessible' });
+            cleanup();
+            return;
+          }
+          taskSummary = {
+            id: task.id,
+            status: task.status,
+            version: task.version,
+            attemptCount: task.attemptCount,
+            maxAttempts: task.maxAttempts,
+            worktreeBranch: task.worktreeBranch,
+            lastError: task.lastError,
+            resultSummary: task.resultSummary,
+          };
+        } catch (err) {
+          writeSse('error', { code: err?.code ?? 'AUTH_FAILED', message: err?.message ?? 'Auth check failed' });
+          cleanup();
+          return;
+        } finally {
+          checkHub?.close();
+        }
+
+        if (hasNewEvents || stateChanged || (taskSummary && taskSummary.status !== lastTaskStatus)) {
+          lastSeq = Math.max(lastSeq, prog.lastSeq ?? lastSeq);
+          lastUpdatedAt = prog.state?.updatedAt ?? lastUpdatedAt;
+          if (taskSummary) lastTaskStatus = taskSummary.status;
+          writeSse('update', {
+            task: taskSummary,
+            active: Boolean(prog.state?.active),
+            progress: prog.state,
+            events: prog.events,
+            lastSeq,
+            elapsedMs: prog.elapsedMs,
+          });
+        } else if (ticks % 35 === 0) {
+          res.write(': keepalive\n\n');
+        }
+
+        if (prog.state && !prog.state.active) {
+          writeSse('done', { taskId, outcome: prog.state.outcome, stage: prog.state.stage });
+          cleanup();
+        }
+      }
+    }, 400);
+    pollTimer.unref?.();
   }
 
   const server = http.createServer(async (req, res) => {
@@ -449,6 +602,64 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
         }));
         return;
       }
+      if (pathname === '/api/dispatches' && method === 'GET') {
+        await withAuth(req, res, (hub) => {
+          const dispatches = listVisibleDispatchProgress(hub, {
+            limit: parseInteger(query.get('limit')) ?? 20,
+            activeOnly: Boolean(parseBool(query.get('activeOnly'))),
+          });
+          return { count: dispatches.length, dispatches };
+        });
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/progress$/.exec(pathname);
+      if (match && method === 'GET') {
+        await withAuth(req, res, (hub) =>
+          getDirectTaskProgress(hub, decodeURIComponent(match[1]), {
+            tailLines: parseInteger(query.get('tail')) ?? parseInteger(query.get('tailLines')) ?? 60,
+            sinceSeq: parseInteger(query.get('since')) ?? parseInteger(query.get('sinceSeq')) ?? 0,
+          }),
+        );
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/stream$/.exec(pathname);
+      if (match && method === 'GET') {
+        await handleDispatchStream(
+          req,
+          res,
+          decodeURIComponent(match[1]),
+          parseInteger(query.get('since')) ?? parseInteger(query.get('sinceSeq')) ?? 0,
+        );
+        return;
+      }
+      match = /^\/api\/tasks\/([^/]+)\/dispatch$/.exec(pathname);
+      if (match && method === 'POST') {
+        const body = await readJson(req);
+        await withAuth(req, res, (hub, rawToken) =>
+          runDirectTaskDispatch({
+            hub,
+            taskId: decodeURIComponent(match[1]),
+            config: resolvedDispatchConfig ?? loadDirectDispatchConfigFromEnv(),
+            options: {
+              repoPath: body.repoPath,
+              baseBranch: body.baseBranch,
+              adapter: body.adapter,
+              reviewerAdapter: body.reviewerAdapter,
+              executorAgentId: body.executorAgentId,
+              reviewerAgentId: body.reviewerAgentId,
+              noReview: body.noReview,
+              timeoutMs: body.timeoutMs,
+              maxBudgetUsd: body.maxBudgetUsd,
+              cleanupWorktreeOnSuccess: body.cleanupWorktreeOnSuccess,
+              notifyInbox: body.notifyInbox,
+              background: body.background,
+              dryRun: body.dryRun,
+              callerToken: rawToken,
+            },
+          }),
+        );
+        return;
+      }
       match = /^\/api\/tasks\/([^/]+)\/transition$/.exec(pathname);
       if (match && method === 'POST') {
         const body = await readJson(req);
@@ -479,7 +690,15 @@ export function createHubHttpServer({ dbPath, host = '127.0.0.1', port = 3847, r
       match = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(pathname);
       if (match && method === 'POST') {
         const body = await readJson(req);
-        await withAuth(req, res, (hub) => ({ task: hub.cancelTask(decodeURIComponent(match[1]), body) }));
+        await withAuth(req, res, (hub) => {
+          const taskId = decodeURIComponent(match[1]);
+          const task = hub.cancelTask(taskId, body);
+          const cancelSignal = requestDispatchCancel(hub.store?.dbPath, taskId, {
+            actor: hub.auth.agentId,
+            reason: body.reason,
+          });
+          return { task, cancelSignal };
+        });
         return;
       }
       match = /^\/api\/tasks\/([^/]+)\/review$/.exec(pathname);

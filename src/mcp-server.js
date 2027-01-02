@@ -9,7 +9,7 @@ import { resolveDbPath } from './paths.js';
 import { AgentMemory, MEMORY_KINDS } from './store.js';
 
 export const SERVER_NAME = 'agent-memory';
-export const SERVER_VERSION = '0.6.0';
+export const SERVER_VERSION = '0.7.0';
 
 const kindSchema = z.enum(MEMORY_KINDS);
 
@@ -312,7 +312,7 @@ function registerTools(server, store) {
  * Start the MCP server over stdio. `serveStdio` keeps one server instance per
  * connection and serves both the 2026-era and legacy MCP handshakes.
  */
-export function startMcpServer({ dbPath, agent, scope, token } = {}) {
+export function startMcpServer({ dbPath, agent, scope, token, dispatchConfig } = {}) {
   const resolvedToken = token ?? (process.env.AGENT_MEMORY_TOKEN?.trim() || null);
   if (!resolvedToken) {
     const error = new Error(
@@ -340,7 +340,7 @@ export function startMcpServer({ dbPath, agent, scope, token } = {}) {
           instructions: HUB_MCP_INSTRUCTIONS,
         },
       );
-      registerHubTools(server, hub);
+      registerHubTools(server, hub, { dispatchConfig: dispatchConfig ?? null });
       return server;
     },
     {

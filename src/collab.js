@@ -69,9 +69,9 @@ export function sanitizeSensitiveText(value, maxLength = 4000) {
   if (value === undefined || value === null) return null;
   let text = String(value);
   text = text
-    .replace(/amem_[A-Za-z0-9_-]{8,}/g, '[REDACTED_AGENT_TOKEN]')
-    .replace(/sk-[A-Za-z0-9_-]{12,}/g, '[REDACTED_API_KEY]')
-    .replace(/gh[opusr]_[A-Za-z0-9_]{12,}/g, '[REDACTED_GH_TOKEN]')
+    .replace(/(?<![A-Za-z0-9_])amem_[A-Za-z0-9_-]{8,}/g, '[REDACTED_AGENT_TOKEN]')
+    .replace(/(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{12,}/g, '[REDACTED_API_KEY]')
+    .replace(/(?<![A-Za-z0-9_])gh[opusr]_[A-Za-z0-9_]{12,}/g, '[REDACTED_GH_TOKEN]')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]{12,}/gi, '$1[REDACTED_TOKEN]');
   if (text.length > maxLength) {
     text = `${text.slice(0, Math.max(0, maxLength - 15))}...[truncated]`;
@@ -1853,6 +1853,37 @@ export class CollaborationStore {
     });
   }
 
+  listRecentDispatchedTasks(options = {}) {
+    const limit = normalizeLimit(options.limit ?? 3, 3, 20);
+    const hours = Number(options.hours ?? 24);
+    const sinceIso = options.sinceIso ?? new Date(Date.now() - Math.max(1, hours) * 3600_000).toISOString();
+    const conditions = [
+      't.owner_id = ?',
+      "t.status = 'succeeded'",
+      '(t.worktree_branch IS NOT NULL OR t.execution_result IS NOT NULL)',
+      't.updated_at >= ?',
+    ];
+    const params = [this.ownerId, sinceIso];
+    if (options.policyFilter?.sql) {
+      conditions.push(`(${options.policyFilter.sql})`);
+      params.push(...(options.policyFilter.params ?? []));
+    }
+    if (options.agentId) {
+      const id = normalizeOptionalAgentId(options.agentId, 'agentId');
+      conditions.push('(t.assignee_agent_id = ? OR t.owner_agent_id = ? OR t.reviewer_agent_id = ?)');
+      params.push(id, id, id);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT t.* FROM tasks t
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY t.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit);
+    return rows.map((row) => this._formatTaskWithDeps(row));
+  }
+
   summary(options = {}) {
     const policyFilter = options.policyFilter;
     const conditions = ['t.owner_id = ?'];
@@ -1872,11 +1903,15 @@ export class CollaborationStore {
       includeDone: false,
       limit: 25,
     });
-    const recentCompleted = this.listTasks({
-      policyFilter,
-      status: 'done',
-      limit: 10,
-    });
+    const recentCompleted = this.db
+      .prepare(
+        `SELECT t.* FROM tasks t
+         WHERE ${conditions.join(' AND ')} AND t.status IN ('done', 'succeeded')
+         ORDER BY t.updated_at DESC
+         LIMIT 10`,
+      )
+      .all(...params)
+      .map((row) => this._formatTaskWithDeps(row));
     const messageTotal = Number(
       this.db.prepare('SELECT COUNT(*) AS count FROM agent_messages WHERE owner_id = ?').get(this.ownerId).count,
     );
@@ -1889,7 +1924,7 @@ export class CollaborationStore {
     return {
       taskCounts: counts,
       activeTaskCount: ACTIVE_TASK_STATUSES.reduce((sum, s) => sum + (counts[s] ?? 0), 0),
-      doneTaskCount: counts.done ?? 0,
+      doneTaskCount: (counts.done ?? 0) + (counts.succeeded ?? 0),
       activeTasks,
       recentCompleted,
       messageTotal,

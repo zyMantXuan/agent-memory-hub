@@ -236,10 +236,30 @@ import('node:sqlite').then(({ DatabaseSync }) => {
 
 ---
 
-## 6.5 Phase 3 任务派单器与 Worktree 隔离运行
+## 6.5 Phase 3/4A 任务派单器、双模直派与 Worktree 隔离运行
 
 ```powershell
-# 单次轮询验证（显式指定目标仓库、base branch、独立审查者；不自动 push/merge/删分支）
+# 1) 单任务受控直派预检（零模型调用，校验白名单仓库、分支、状态与身份；token 从文件读取不进命令行历史）
+node bin/dispatcher.js `
+  --token-file ~/.agent-memory/claude-code-token.txt `
+  --task <TASK_ID> `
+  --repo <REPO_DIR>/agent-memory `
+  --base-branch main `
+  --adapter claude `
+  --reviewer-agent codex `
+  --dry-run
+
+# 2) 确认预检通过后执行单任务直派（默认保留 worktree 与分支；不自动 push/merge/删分支）
+node bin/dispatcher.js `
+  --token-file ~/.agent-memory/claude-code-token.txt `
+  --task <TASK_ID> `
+  --repo <REPO_DIR>/agent-memory `
+  --base-branch main `
+  --adapter claude `
+  --reviewer-agent codex `
+  --timeout-ms 300000
+
+# 3) 单次队列轮询模式（按游标消费 queued 事件）
 $env:AGENT_MEMORY_TOKEN = "<EXECUTOR_AGENT_TOKEN>"
 node bin/dispatcher.js `
   --repo <REPO_DIR>/agent-memory `
@@ -251,7 +271,27 @@ node bin/dispatcher.js `
   --once
 ```
 
-- `AGENT_MEMORY_TOKEN` 必填且不会传入子进程环境或写入日志。
+- **双模共存（后台直派 + 手动打开窗口接力，同一份账本互不打架）**：
+  - 手动交互任务（`create_task`，`status: open`）绝不会被直派或派单器抢走，等你亲自打开对应 Agent 窗口时由 `memory-recall-hook` 自动提醒。
+  - 可派单任务（`enqueue_task`，`status: queued`）既可由总控通过 MCP `dispatch_task` / HTTP `POST /api/tasks/:id/dispatch` / `bin/dispatcher.js --task <id>` 直接拉起无头执行器，也可由你手动打开窗口先 `claim_task` 领走（原子抢单防重做）。
+  - 后台派单完成（`succeeded`）或阻塞/失败（`failed`）后，自动向任务创建者与审查者发送 Inbox 通知（严格遵守 `private`/`restricted` 可见性）；同时 `src/recall.js` 在自动召回中注入任务的 `goal`、`worktreeBranch`/`worktreePath`、上轮评审/错误摘要，以及近 24 小时内刚完成未合并的派单任务，确保你随时切回任意 Agent 窗口都能无缝接上上下文。
+- **4×4 全互联适配路由与真异构互审（`claude` / `codex` / `dsh` / `agy`）**：
+  - `adapter: "auto"`（默认）按执行者身份自动路由：`claude-code → claude`（`claude.exe -p`）、`codex → codex`（`codex.exe exec --sandbox workspace-write`）、`deepseek-harness → dsh`（`DeepSeek Harness.exe --profile headless --permission-mode workspace-write`，`ELECTRON_RUN_AS_NODE=1`、`shell: false`）、`antigravity → agy`（`agy --output-format json --mode auto -p`，通过 `stdin` 传完整任务上下文）。
+  - `reviewerAdapter: "auto"`（默认）与 `defaultReviewerAgentId: "auto"` 优先挑选**第三方**（既非调用方也非执行方）已配置的物理只读审查器（Claude `--tools ""`、Codex `--sandbox read-only`、DSH `--permission-mode read-only`、Antigravity `agy --mode plan`），实现真正的跨模型/跨供应商异构互审。
+  - 可通过中心配置文件或环境变量 `AGENT_MEMORY_CLAUDE_BIN`、`AGENT_MEMORY_CODEX_BIN`、`AGENT_MEMORY_DSH_DIR`、`AGENT_MEMORY_AGY_BIN` 指定本机路径；未显式设置 `agyBin` 时自动探测 `%LOCALAPPDATA%\agy\bin\agy.exe`（或 `~/.local/bin/agy`）。
+- **中心配置与双层防递归护栏（Fail-Closed）**：
+  - `AGENT_MEMORY_DISPATCH_CONFIG_FILE`（推荐）：指向一份仅本机可读的 `dispatch-config.json`（包含 `allowedRepos`、`defaultReviewerAgentId`、`maxDepth`、`maxConcurrentDispatches`、二进制路径和 `executorTokensFile`；**绝不保存明文 token**）。4 个客户端的 MCP 配置只需写这 1 行环境变量，且 MCP 每次调用 `dispatch_task` 热加载，修改白名单或安装 `agy` 后无需重启各客户端。
+  - `AGENT_MEMORY_DISPATCH_ALLOWED_REPOS`：单变量覆盖允许操作 Git 仓库白名单（`;` 或换行分隔）；白名单为空时 MCP `dispatch_task` 与 HTTP `POST /api/tasks/:id/dispatch` 默认拒绝（`REPO_NOT_ALLOWED` / 403）。
+  - `AGENT_MEMORY_EXECUTOR_TOKENS_FILE`：指向仅本机可读的 JSON 映射（`{"claude-code": "...", "codex": "...", "deepseek-harness": "...", "antigravity": "..."}`）；跨 Agent 直派时服务端使用目标 Agent 真实独立 token 鉴权，绝不伪造身份。
+  - **实时进度流、后台异步派单与跨进程中途取消（Phase 4D）**：
+    - `dispatch_task` / `POST /api/tasks/:id/dispatch` 支持 `background: true`，通过预检并拿到并发槽位后立即返回，避免阻塞对话或触发 MCP 超时。
+    - 子进程流式输出实时脱敏落盘至 `<dbDir>/run-logs/<taskId>.{state.json,log}`（单文件上限 2 MiB），支持 MCP `get_task_progress`、HTTP `GET /api/dispatches` / `GET /api/tasks/:id/progress` / `GET /api/tasks/:id/stream`（Bearer SSE，不把 token 放进 URL）以及 `/admin` 面板「实时派单监视器」实时盯盘；严格遵循 `MemoryPolicy` 隔离 `private`/`restricted` 任务。
+    - 任意客户端调用 `cancel_task` 或在 `/admin` 点击「取消」都会立即写跨进程取消信号并触发 `AbortController`，秒杀正在跑的后台子进程、释放并发槽位并保留 worktree 现场。
+  - **防死循环 / 防套娃双层护栏**：
+    1. **深度 & 调用链防环**：向所有无头子进程透传 `AGENT_MEMORY_DISPATCH_DEPTH`、`AGENT_MEMORY_DISPATCH_MAX_DEPTH`（默认 `1`，上限 `5`）与 `AGENT_MEMORY_DISPATCH_CALL_CHAIN`；深度达上限报 `DISPATCH_DEPTH_EXCEEDED`（409），调用链闭环回跳报 `DISPATCH_CYCLE_DETECTED`（409）。
+    2. **SQLite 全局并发槽位锁**：利用 `dispatcher_state` 租约槽位（`direct-dispatch-slot-0..N-1`，默认 `maxConcurrentDispatches = 1`），即使子进程 CLI 裁剪环境变量，嵌套二次派单仍会被服务端直接拦截（`DISPATCH_CONCURRENCY_LIMIT` / 429），且进程异常退出后租约到期自动释放不死锁。
+    3. 可选 `allowSelfDispatch: false` 禁止深度 0 自己无头调自己（`SELF_DISPATCH_FORBIDDEN` / 403）。
+- `AGENT_MEMORY_TOKEN`（或 `--token-file`）必填且不会传入子进程环境或写入日志。
 - 默认隔离参数：Executor 使用 `--strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode acceptEdits` 并显式通过 `--disallowedTools` 拦截 `git push/merge/rebase/branch -D/reset --hard`；Reviewer 默认使用 `--tools ""` + `--disallowedTools "Edit,Write,Bash,NotebookEdit"` 实现物理只读 diff 评审。
 - 重试与按轮次反馈透传：
   - `reviewResult` 与执行失败的 `executionResult`/`lastError` 均显式绑定到对应 `attempt` 轮次；`retryTask` 保留并兼容旧版无 `.attempt` 的 `executionResult`（`resetAttempts: true` 时统一清空历史重试上下文）；HTTP `POST /api/tasks/:id/retry` 仅接受显式字段白名单。
@@ -260,7 +300,7 @@ node bin/dispatcher.js `
   - `buildExecutionPrompt()` 仅在 `attemptCount > 1` 且 `attempt === attemptCount - 1` 时注入上轮上下文：评审反馈仅在 `verdict` 有效且非 `approved`（`changes_requested` / `rejected`）时注入，否则回退注入上轮执行错误；所有注入文本统一做凭据脱敏与长度截断。
 - 失败/超时 Worktree 策略：默认 `cleanupWorktreeOnFailure: false`，失败或超时后会保留 worktree 便于人工排障或重试复用；确定放弃任务时，应先校验路径位于预期 worktree 根目录内，再显式调用清理逻辑移除 worktree（默认保留 `agent-task/*` 分支）。
 - 第三方兼容端点费用边界：若 Claude CLI 路由至第三方 Anthropic 兼容端点（如 DeepSeek 兼容模型），stderr 可能出现 `unrecognized_model` 且不输出精确 USD 账单，`--max-budget-usd` 不可替代服务端限额；应以 `--timeout-ms`、`maxAttempts` 与服务商控制台账单/配额作为主要费用防线。
-- 运行建议与后端边界：当前仅建议以 `--once` 模式做人工触发的受控试运行与人工合并准备，**暂不建议开启常驻 daemon 自动派单**；且默认 Reviewer 与 Executor 共享同一 Claude CLI / 模型后端（仅通过独立 Agent 身份与 `--tools ""` 隔离），尚未接入异构模型/供应商 Reviewer。
+- 运行建议与实测边界：当前仅建议以按需单任务直派（`dispatch_task` / `--task`）或 `--once` 模式做人工触发的受控试运行，**暂不建议开启常驻 daemon 自动派单**；`claude` / `codex` / `dsh` / `agy` 四端异构适配器、防循环护栏及实时进度/SSE/取消链路已通过自动化模拟测试（`node --test` 45/45），但真实付费模型试运行目前仅完成 `claude.exe` 闭环，`codex` / `dsh` / `agy` 的真实模型调用尚待单独批准与试运行验收。
 - 模拟与真实试运行分离：`node --test` 与 `node scripts/accept-phase3-claude.mjs --mode mock` 为零费用模拟覆盖；`--mode live --confirm-paid-call` 及小范围真实代码试运行须在可丢弃非生产仓库和临时库中执行，绝不触碰生产库或生产仓库。
 - 未配置 `--repo` 时不会擅自对任何目录建 worktree；任务若引用白名单外仓库直接标记 `failed`。
 - 合并、推送与删除 `agent-task/*` 分支保留为人工操作。
@@ -297,12 +337,14 @@ agent-memory/
   src/
     store.js                            SQLite schema v6、FTS5、版本/历史/审计/事件、embedding 表读写
     collab.js                           多 Agent 协作存储（tasks 状态机、fencing 资源锁、dispatcher 状态、task_runs、信箱）
-    dispatcher.js                       事件驱动任务派单器（持久化游标、去重、Leader Lease、崩溃恢复）
+    dispatcher.js                       事件驱动任务派单器（持久化游标、去重、Leader Lease、崩溃恢复、单任务直派、Inbox 通知）
+    direct-dispatch.js                  Phase 4A–4D 4×4 全互联双模受控直派（中心配置热加载、background 异步执行、fail-closed 白名单、防递归/防环/并发槽位护栏、非伪造跨 Agent 执行 token）
+    run-progress.js                     Phase 4D 跨进程实时进度跟踪、脱敏流式日志（run-logs）与跨进程中止信号
     worktree.js                         Git worktree 隔离管理（独立分支、只读 diff、绝不 push/merge/删分支）
-    adapters.js                         安全子进程封装、Claude Code 无头执行与独立只读 Reviewer adapter
+    adapters.js                         安全子进程封装（流式 onLine/onSpawn）、Adapter Registry（claude / codex / dsh / agy 无头执行与物理只读 Reviewer）
     policy.js                           MemoryPolicy 统一权限与可见性过滤接口
     hub.js                              SharedMemoryHub 统一服务层（认证、策略、检索、embedding 管理）
-    hub-tools.js                        新 MCP 工具面（15 个 Hub 工具）
+    hub-tools.js                        新 MCP 工具面（39 个认证 Hub 工具：15 记忆 + 24 协作/派单/实时进度）
     http-server.js                      本地 HTTP API（127.0.0.1、Bearer、限流、安全头）
     admin.html                          本地管理面板 UI
     embeddings.js                       EmbeddingProvider、Registry、OpenAI/Local 适配层、向量/Hybrid 工具
@@ -316,7 +358,8 @@ agent-memory/
     local-embed-server.py               本地 fastembed HTTP 服务（127.0.0.1:11435）
     accept-phase3-claude.mjs            Phase 3 隔离验收脚本（--mode mock / --mode live --confirm-paid-call）
   test/
-    worktree-adapters.test.js           Phase 3B 测试（真实 git worktree、成功/失败/超时/取消、防注入、独立只读评审）
+    direct-dispatch.test.js             Phase 4A/4B/4C 测试（4×4 全互联、中心配置、防递归/防环/并发槽位、claude/codex/dsh/agy 路由与异构互审、双模保护、HTTP/MCP/CLI 直派）
+    worktree-adapters.test.js           Phase 3B 测试（真实 git worktree、成功/失败/超时/取消、防注入、独立只读评审、3 轮防串用）
     dispatcher.test.js                  Phase 3A 测试（游标持久化、去重、并发派单互斥、崩溃恢复、状态机与权限）
     phase2.test.js                      Phase 2 测试（fencing 资源锁、能力名录/匹配、标准 handoff、HTTP/MCP/Hook）
     collab.test.js                      Phase 1 测试（任务依赖、原子抢单、租约接管、私信隔离、MCP/HTTP/Hook）
